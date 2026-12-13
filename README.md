@@ -1,4 +1,33 @@
-# Oxrift
+# Oxrift (Xboard 增强分支)
+
+本仓库基于上游 [hajidishu/oxrift](https://github.com/hajidishu/oxrift)（`v0.0.4`）增强，重点补全 Xboard 节点/机器模式能力、官方 `oxrift-v1` 原生路由下发、MPTCP、PROXY Protocol 与安全加固。
+
+## 本分支功能更新与代码改动
+
+### 1. Xboard 面板能力补全（对齐 Xboard-Node）
+- **双模式支持**：除原有机器模式（`mode: machine`）外，新增 **Xboard 节点模式（`mode: node`）**，支持 `node_id` / `node_ids`、`node_type`、UniProxy v1 配置/用户拉取，以及上报接口 `v2/server/report` → `v1/UniProxy/push|alive|status` 自动回退（`crates/panel-adapters/src/xbnode.rs`、`apps/proxy/src/runtime/managed/xbnode.rs`）。
+- **原生 `oxrift-v1` 路由协议支持**：与 `v2node` 共用严格原生路由解析模块 `crates/panel-adapters/src/oxrift_routing.rs`，Xboard 拉取配置时携带 `routing_format=oxrift-v1`、`dns_format=oxrift-v1`、`geodata_format=oxrift-v2`，完整支持 `oxrift_routing`（`schema_version: 1`，含 `outbounds` / `routing` / `dns` / `geodata`，遵循 [路由文档](docs/routing.md)），支持 HTTP `409` 策略冲突报错，并在策略应用成功时输出 `INFO` 日志。
+- **附带 Xboard 零侵入路由插件**：见 [`contrib/xboard-plugin/OxriftRouting/`](contrib/xboard-plugin/OxriftRouting/README.md)（v1.1.0），安装到 Xboard `plugins/` 后自动将原生「路由管理」规则实时编译为 `oxrift_routing` 下发。
+- **WebSocket 双向同步与跨节点全局设备限制**：扩展 `crates/panel-adapters/src/xbnode/websocket.rs` 与 `apps/proxy/src/runtime/managed/xbnode.rs`，支持 `sync.nodes`、`sync.config`、`sync.users`、`sync.user.delta`、`sync.devices`（限制上限防内存滥用），以及 `report.devices` 与 `node.status` 上报，实现跨节点全局 `device_limit` 闸门。
+- **托管协议与字段兼容**：新增托管 `socks`、`http`、`naive` 协议支持；兼容 PHP 弱类型（字符串端口/数字、空数组 `[]`）、Hysteria2 `obfs-password`、`tls_alpn`、WS/H2 `host` 请求头、旧版 `auto_tls`/`domain` 回退；补充 Linux `/proc/net/dev` 实时网卡速率上报（`net.in_speed` / `net.out_speed`）。
+
+### 2. MPTCP 支持（RFC 8684）
+- 在 `crates/proxy-core/src/network/outbound.rs`、`crates/proxy-core/src/routing.rs` 与 `apps/proxy/src/runtime/listeners.rs` 中实现 Linux `IPPROTO_MPTCP (262)` 入站监听与出站拨号；内核不支持或非 Linux 平台自动优雅回退普通 TCP。
+- 支持全局 `relay.mptcp`、本地入站/出站 `mptcp`、以及 Xboard 面板级/节点级 `mptcp` / `tcp_multi_path` / `tcpMptcp` 配置。
+
+### 3. HAProxy PROXY Protocol v1/v2 与防伪造白名单
+- 新增零过读解析器 `crates/proxy-core/src/transport/proxy_protocol.rs`（保留原始 `TcpStream`，兼容 REALITY / Vision / `splice`），支持 v1/v2 解析并限制头部大小与非法字节。
+- 新增 `accept_proxy_protocol` 与 `proxy_protocol_trusted_cidrs` 受信来源 CIDR 白名单（`crates/proxy-config/src/schema.rs`、`apps/proxy/src/runtime/listeners.rs`），拒绝非白名单来源伪造客户端 IP。
+
+### 4. 安全审计修复与依赖漏洞升级
+- **SSRF 绕过修复**（`crates/proxy-core/src/routing/matcher.rs`）：对 IPv4-mapped IPv6（`::ffff:127.0.0.1`）及域名字段夹带的 IP 字面量统一规范化（`.to_canonical()`），防止绕过 `ip_cidrs` / `geoip` 拦截规则。
+- **远程任意文件读取防护**（`crates/panel-adapters/src/xbnode/config.rs`、`crates/panel-adapters/src/oxrift_routing.rs`）：拒绝远程面板通过 `cert_mode: file` 或托管路由读取宿主机任意文件路径/环境变量，`file` 模式仅允许引用本地 `oxrift.yaml` 中显式配置的 `tls_certificates`。
+- **HTTP / SOCKS5 托管准入与计费修复**：补齐托管 HTTP / SOCKS5 入站的异步全局设备数准入校验，并修复托管 HTTP 入站不限速用户明文 HTTP 请求漏计流量的问题（`apps/proxy/src/runtime/http.rs` `CountedStream`）。
+- **依赖 CVE 升级**（`Cargo.toml` / `Cargo.lock`）：升级 `serde_json` → `1.0.157`、`x25519-dalek` → `3.0.0`、`curve25519-dalek` → `5.1.0`、`heapless` → `0.9.4`、`lru` → `0.19.2`，通过 `cargo audit`（0 已知漏洞、0 unsound 警告）。
+
+---
+
+## 原项目简介
 
 Oxrift 是一个用 Rust 编写特化多用户性能和单节点多实例功能的代理核心，支持包括vless、anytls在内的多种代理协议。
 

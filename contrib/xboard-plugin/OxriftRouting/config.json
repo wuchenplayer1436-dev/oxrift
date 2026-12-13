@@ -1,0 +1,61 @@
+{
+    "name": "Oxrift 原生路由适配",
+    "code": "oxrift_routing",
+    "type": "feature",
+    "version": "1.1.0",
+    "description": "自动同步 Xboard 原生「路由管理」规则并实时编译为 Oxrift 官方 oxrift-v1 原生策略下发（支持 block / direct / dns / proxy、正则审计、通配符、IP/CIDR、GeoSite/GeoIP，同时支持可选附加 Oxrift YAML 策略组合）",
+    "author": "Oxrift Community",
+    "require": {
+        "xboard": ">=1.0.0"
+    },
+    "config": {
+        "sync_panel_routes": {
+            "type": "boolean",
+            "default": true,
+            "label": "自动同步 Xboard「路由管理」规则（推荐开启）",
+            "description": "开启后，直接在 Xboard 原生「路由管理」维护规则并在「节点管理 → 路由组」勾选即可，插件自动实时编译为符合 Oxrift routing.html 规范的 oxrift_routing 下发，无需双份维护"
+        },
+        "geosite_url": {
+            "type": "string",
+            "default": "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+            "label": "GeoSite 数据源 URL",
+            "description": "当路由管理中使用 geosite: 规则时自动附加的远程 geosite.dat 地址"
+        },
+        "geoip_url": {
+            "type": "string",
+            "default": "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat",
+            "label": "GeoIP 数据源 URL",
+            "description": "当路由管理中使用 geoip: 规则时自动附加的远程 geoip.dat 地址"
+        },
+        "strict_mode": {
+            "type": "boolean",
+            "default": false,
+            "label": "严格模式（仅在关闭自动同步时生效）",
+            "description": "当关闭自动同步且节点绑定了旧版路由组却未配置 Oxrift 策略时返回 HTTP 409"
+        },
+        "strip_legacy_fields": {
+            "type": "boolean",
+            "default": true,
+            "label": "自动清理旧版路由字段",
+            "description": "当节点请求携带 routing_format=oxrift-v1 时，从响应中移除旧版 routes / custom_routes / custom_outbounds / custom_route_rules"
+        },
+        "default_policy_yaml": {
+            "type": "text",
+            "default": "schema_version: 1\noutbounds:\n  direct:\n    protocol: direct\n  block:\n    protocol: reject\nrouting:\n  rules: []\n  default_outbound: direct\n",
+            "label": "可选：基础/自定义出站与兜底策略（YAML）",
+            "description": "可在此预定义供路由管理 action=proxy 引用的额外出站（如落地 SOCKS5/VLESS），或在无规则时作为兜底"
+        },
+        "named_policies_yaml": {
+            "type": "text",
+            "default": "",
+            "label": "可选：附加命名 Oxrift 策略库（YAML）",
+            "description": "进阶用法：定义额外的 Oxrift 原生 YAML 策略片段，与 Xboard 路由管理自动合并"
+        },
+        "node_bindings_yaml": {
+            "type": "text",
+            "default": "",
+            "label": "可选：附加节点/路由组绑定覆盖（YAML）",
+            "description": "进阶用法：按 routes / nodes ID 追加或覆盖命名策略（留空则完全按 Xboard 路由管理自动同步）"
+        }
+    }
+}
