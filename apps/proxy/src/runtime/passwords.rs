@@ -63,6 +63,23 @@ impl Named {
         Ok(Self { accounts })
     }
 
+    pub(super) fn managed(users: &Users) -> Self {
+        let specs = users.active_specs();
+        let mut accounts = HashMap::with_capacity(specs.len());
+        for user in specs {
+            let uuid_str = user.uuid.hyphenated().to_string();
+            let password = Sha256::digest(uuid_str.as_bytes()).into();
+            accounts.insert(
+                uuid_str,
+                Account {
+                    uuid: user.uuid,
+                    password,
+                },
+            );
+        }
+        Self { accounts }
+    }
+
     pub(super) fn authenticate(&self, name: &[u8], password: &[u8]) -> Option<Uuid> {
         let account = self.accounts.get(std::str::from_utf8(name).ok()?)?;
         aws_lc_rs::constant_time::verify_slices_are_equal(

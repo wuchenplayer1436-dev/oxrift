@@ -106,6 +106,43 @@ impl Server {
         })
     }
 
+    pub fn managed(
+        accounts: impl IntoIterator<Item = (String, String, Uuid)>,
+        pem: Option<(&[u8], &[u8])>,
+        live: Option<&Arc<crate::security::LiveCertificate>>,
+        alpn: &[String],
+    ) -> Result<Self> {
+        let h2 = alpn.is_empty() || alpn.iter().any(|value| value == "h2");
+        let h3 = alpn.iter().any(|value| value == "h3");
+        let http3 = if h3 {
+            let h3_alpn = [String::from("h3")];
+            let mut config = match (live, pem) {
+                (Some(live), _) => {
+                    quic::server_live(live, &h3_alpn, false, Congestion::Cubic, false)?
+                }
+                (None, Some((cert, key))) => {
+                    quic::server_config(cert, key, &h3_alpn, false, Congestion::Cubic, false)?
+                }
+                (None, None) => anyhow::bail!("managed Naive HTTP/3 requires TLS"),
+            };
+            config.transport_config(http3::transport(false));
+            Some(config)
+        } else {
+            None
+        };
+        let mut credentials = HashMap::new();
+        for (name, password, id) in accounts {
+            credential(&name, &password)?;
+            credentials.insert(name, (Sha256::digest(password).into(), id));
+        }
+        Ok(Self {
+            http2: h2,
+            http3,
+            accounts: credentials,
+            site: Site::load(None, Path::new("."))?,
+        })
+    }
+
     pub async fn h2(
         self: &Arc<Self>,
         stream: Stream,

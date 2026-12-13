@@ -46,6 +46,20 @@ pub(super) fn local(
     Ok(Arc::new(server))
 }
 
+pub(super) fn managed(
+    users: &Users,
+    pem: Option<(&[u8], &[u8])>,
+    live: Option<&Arc<proxy_core::security::LiveCertificate>>,
+    alpn: &[String],
+) -> Result<Arc<Server>> {
+    let credentials = users.active_specs().into_iter().map(|user| {
+        let password = user.uuid.hyphenated().to_string();
+        (user.uid.to_string(), password, user.uuid)
+    });
+    let server = Server::managed(credentials, pem, live, alpn)?;
+    Ok(Arc::new(server))
+}
+
 pub(super) fn forward(node: &NodeState, shared: &Shared, stop: CancellationToken) -> Forward {
     Forward {
         inbound: node.name.clone(),

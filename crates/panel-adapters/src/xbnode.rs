@@ -1,16 +1,17 @@
 mod config;
 mod websocket;
 
-pub use websocket::XboardEvent;
+pub use websocket::{XboardEvent, XboardWsOutgoing};
 
 use std::{
     collections::{BTreeMap, HashSet},
     net::IpAddr,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
-use proxy_config::PanelCertificateFiles;
+use proxy_config::{GeoData, PanelCertificateFiles};
 use reqwest::{Client, Method, Proxy, StatusCode, Url, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::Semaphore;
@@ -24,15 +25,28 @@ use crate::{
 
 const MACHINE_NODES: &str = "api/v2/server/machine/nodes";
 const MACHINE_STATUS: &str = "api/v2/server/machine/status";
-const CONFIG: &str = "api/v2/server/config";
-const USERS: &str = "api/v2/server/user";
-const REPORT: &str = "api/v2/server/report";
+const V2_CONFIG: &str = "api/v2/server/config";
+const V2_USERS: &str = "api/v2/server/user";
+const V2_REPORT: &str = "api/v2/server/report";
+const V1_CONFIG: &str = "api/v1/server/UniProxy/config";
+const V1_USERS: &str = "api/v1/server/UniProxy/user";
+const V1_PUSH: &str = "api/v1/server/UniProxy/push";
+const V1_ALIVE: &str = "api/v1/server/UniProxy/alive";
+const V1_STATUS: &str = "api/v1/server/UniProxy/status";
+
+enum XboardMode {
+    Machine { machine_id: u64 },
+    Node { node_type: Option<String> },
+}
 
 pub struct Xboard {
     base: Url,
-    machine_id: u64,
+    mode: XboardMode,
     token: String,
     certificates: BTreeMap<String, PanelCertificateFiles>,
+    mptcp: bool,
+    geodata: Option<GeoData>,
+    v1_report_fallback: AtomicBool,
     client: Client,
     pulls: Semaphore,
 }
@@ -65,6 +79,14 @@ pub struct MachineStatus {
     pub swap: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk: Option<Usage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net: Option<NetSpeed>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct NetSpeed {
+    pub in_speed: f64,
+    pub out_speed: f64,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -75,10 +97,13 @@ pub struct Usage {
 
 #[derive(Serialize)]
 struct Auth<'a> {
-    machine_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_id: Option<u64>,
     token: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     node_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_type: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -100,9 +125,24 @@ struct Online<'a> {
     online: BTreeMap<u64, usize>,
 }
 
+#[derive(Serialize)]
+struct StatusReport {
+    status: MachineStatus,
+}
+
 #[derive(Deserialize)]
-struct Acknowledgement {
-    data: bool,
+#[serde(untagged)]
+enum Acknowledgement {
+    Wrapped { data: bool },
+    Direct(bool),
+}
+
+impl Acknowledgement {
+    fn accepted(&self) -> bool {
+        match self {
+            Self::Wrapped { data } | Self::Direct(data) => *data,
+        }
+    }
 }
 
 impl Xboard {
@@ -112,6 +152,52 @@ impl Xboard {
         token: String,
         certificates: BTreeMap<String, PanelCertificateFiles>,
         proxy: Option<Proxy>,
+        mptcp: bool,
+        geodata: Option<GeoData>,
+    ) -> Result<Self> {
+        ensure!(machine_id > 0, "Xboard machine ID must be positive");
+        Self::build(
+            url,
+            XboardMode::Machine { machine_id },
+            token,
+            certificates,
+            proxy,
+            mptcp,
+            geodata,
+        )
+    }
+
+    pub fn new_node(
+        url: &str,
+        node_type: Option<String>,
+        token: String,
+        certificates: BTreeMap<String, PanelCertificateFiles>,
+        proxy: Option<Proxy>,
+        mptcp: bool,
+        geodata: Option<GeoData>,
+    ) -> Result<Self> {
+        let node_type = node_type
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        Self::build(
+            url,
+            XboardMode::Node { node_type },
+            token,
+            certificates,
+            proxy,
+            mptcp,
+            geodata,
+        )
+    }
+
+    fn build(
+        url: &str,
+        mode: XboardMode,
+        token: String,
+        certificates: BTreeMap<String, PanelCertificateFiles>,
+        proxy: Option<Proxy>,
+        mptcp: bool,
+        geodata: Option<GeoData>,
     ) -> Result<Self> {
         let base =
             Url::parse(&format!("{}/", url.trim_end_matches('/'))).context("invalid Xboard URL")?;
@@ -126,8 +212,7 @@ impl Xboard {
                 && base.fragment().is_none(),
             "Xboard URL contains authentication or extra components"
         );
-        ensure!(machine_id > 0, "Xboard machine ID must be positive");
-        ensure!(!token.is_empty(), "Xboard machine token is empty");
+        ensure!(!token.is_empty(), "Xboard token is empty");
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -137,9 +222,12 @@ impl Xboard {
         }
         Ok(Self {
             base,
-            machine_id,
+            mode,
             token,
             certificates,
+            mptcp,
+            geodata,
+            v1_report_fallback: AtomicBool::new(false),
             client: builder.build()?,
             pulls: Semaphore::new(16),
         })
@@ -149,15 +237,52 @@ impl Xboard {
         self.base.as_str()
     }
 
+    pub fn is_machine(&self) -> bool {
+        matches!(self.mode, XboardMode::Machine { .. })
+    }
+
+    fn machine_id(&self) -> Option<u64> {
+        match self.mode {
+            XboardMode::Machine { machine_id } => Some(machine_id),
+            XboardMode::Node { .. } => None,
+        }
+    }
+
     fn auth(&self, node_id: Option<u64>) -> Auth<'_> {
-        Auth {
-            machine_id: self.machine_id,
-            token: &self.token,
-            node_id,
+        match &self.mode {
+            XboardMode::Machine { machine_id } => Auth {
+                machine_id: Some(*machine_id),
+                token: &self.token,
+                node_id,
+                node_type: None,
+            },
+            XboardMode::Node { node_type } => Auth {
+                machine_id: None,
+                token: &self.token,
+                node_id,
+                node_type: node_type.as_deref(),
+            },
+        }
+    }
+
+    fn config_path(&self) -> &'static str {
+        if self.is_machine() {
+            V2_CONFIG
+        } else {
+            V1_CONFIG
+        }
+    }
+
+    fn users_path(&self) -> &'static str {
+        if self.is_machine() {
+            V2_USERS
+        } else {
+            V1_USERS
         }
     }
 
     pub async fn discover(&self) -> Result<MachineNodes> {
+        ensure!(self.is_machine(), "discover requires Xboard machine mode");
         let response = self
             .client
             .post(self.base.join(MACHINE_NODES)?)
@@ -209,6 +334,28 @@ impl Xboard {
             .map_err(report_error)
     }
 
+    pub async fn node_status(&self, node_id: u64, status: MachineStatus) -> Result<()> {
+        if !self.is_machine() && self.v1_report_fallback.load(Ordering::Relaxed) {
+            return self
+                .post_v1_query(node_id, V1_STATUS, &status)
+                .await
+                .map_err(report_error);
+        }
+        match self
+            .post(Some(node_id), V2_REPORT, StatusReport { status })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(TrafficError::NotApplied(_)) if !self.is_machine() => {
+                self.v1_report_fallback.store(true, Ordering::Relaxed);
+                self.post_v1_query(node_id, V1_STATUS, &status)
+                    .await
+                    .map_err(report_error)
+            }
+            Err(error) => Err(report_error(error)),
+        }
+    }
+
     async fn get<T: DeserializeOwned + Send + 'static>(
         &self,
         node: u64,
@@ -225,6 +372,13 @@ impl Xboard {
             .get(self.base.join(path)?)
             .header(header::ACCEPT, "application/json")
             .query(&self.auth(Some(node)));
+        if path == self.config_path() {
+            request = request.query(&[
+                ("routing_format", "oxrift-v1"),
+                ("dns_format", "oxrift-v1"),
+                ("geodata_format", "oxrift-v2"),
+            ]);
+        }
         if let Some(etag) = etag {
             request = request.header(header::IF_NONE_MATCH, etag);
         }
@@ -232,6 +386,11 @@ impl Xboard {
         if response.status() == StatusCode::NOT_MODIFIED {
             ensure!(etag.is_some(), "unexpected Xboard 304");
             return Ok(Update::Unchanged);
+        }
+        if path == self.config_path() && response.status() == StatusCode::CONFLICT {
+            anyhow::bail!(
+                "Xboard rejected the assigned routing policy for node {node} (HTTP 409); check the node's route assignment"
+            );
         }
         ensure!(
             response.status() == StatusCode::OK,
@@ -269,6 +428,32 @@ impl Xboard {
             })
             .build()
             .map_err(|error| TrafficError::NotApplied(error.without_url().into()))?;
+        self.execute_report(request).await
+    }
+
+    /// Legacy v1 UniProxy endpoints pass auth in query parameters and raw data in the JSON body.
+    async fn post_v1_query<T: Serialize>(
+        &self,
+        node: u64,
+        path: &str,
+        content: &T,
+    ) -> Result<(), TrafficError> {
+        let url = self
+            .base
+            .join(path)
+            .map_err(|error| TrafficError::NotApplied(error.into()))?;
+        let request = self
+            .client
+            .request(Method::POST, url)
+            .header(header::ACCEPT, "application/json")
+            .query(&self.auth(Some(node)))
+            .json(content)
+            .build()
+            .map_err(|error| TrafficError::NotApplied(error.without_url().into()))?;
+        self.execute_report(request).await
+    }
+
+    async fn execute_report(&self, request: reqwest::Request) -> Result<(), TrafficError> {
         let response = self.client.execute(request).await.map_err(|error| {
             let before_send = error.is_connect();
             let error = error.without_url().into();
@@ -291,8 +476,15 @@ impl Xboard {
                 _ => TrafficError::Unconfirmed(error),
             });
         }
-        let reply: Acknowledgement = decode(response).await.map_err(TrafficError::Unconfirmed)?;
-        if !reply.data {
+        let body = read_body(response)
+            .await
+            .map_err(TrafficError::Unconfirmed)?;
+        if body.is_empty() {
+            return Ok(());
+        }
+        let reply: Acknowledgement = serde_json::from_slice(&body)
+            .map_err(|error| TrafficError::Unconfirmed(error.into()))?;
+        if !reply.accepted() {
             return Err(TrafficError::Unconfirmed(anyhow::anyhow!(
                 "Xboard did not acknowledge the report"
             )));
@@ -304,12 +496,17 @@ impl Xboard {
 impl Panel for Xboard {
     fn node<'a>(&'a self, id: u64, etag: Option<&'a str>) -> PanelFuture<'a, Update<Node>> {
         Box::pin(async move {
-            match self.get::<config::NodeResponse>(id, CONFIG, etag).await? {
+            match self
+                .get::<config::NodeResponse>(id, self.config_path(), etag)
+                .await?
+            {
                 Update::Unchanged => Ok(Update::Unchanged),
                 Update::Changed { value, etag } => {
                     let certificate = self.certificates.get(&id.to_string());
                     Ok(Update::Changed {
-                        value: value.decode(certificate).await?,
+                        value: value
+                            .decode(certificate, self.mptcp, self.geodata.as_ref())
+                            .await?,
                         etag,
                     })
                 }
@@ -319,7 +516,10 @@ impl Panel for Xboard {
 
     fn users<'a>(&'a self, id: u64, etag: Option<&'a str>) -> PanelFuture<'a, Update<UserList>> {
         Box::pin(async move {
-            match self.get::<UserResponse>(id, USERS, etag).await? {
+            match self
+                .get::<UserResponse>(id, self.users_path(), etag)
+                .await?
+            {
                 Update::Unchanged => Ok(Update::Unchanged),
                 Update::Changed { value, etag } => Ok(Update::Changed {
                     value: value.decode()?,
@@ -334,15 +534,43 @@ impl Panel for Xboard {
         id: u64,
         traffic: &'a BTreeMap<u64, [u64; 2]>,
     ) -> PanelFuture<'a, (), TrafficError> {
-        Box::pin(async move { self.post(Some(id), REPORT, Traffic { traffic }).await })
+        Box::pin(async move {
+            if !self.is_machine() && self.v1_report_fallback.load(Ordering::Relaxed) {
+                return self.post_v1_query(id, V1_PUSH, traffic).await;
+            }
+            match self.post(Some(id), V2_REPORT, Traffic { traffic }).await {
+                Ok(()) => Ok(()),
+                Err(TrafficError::NotApplied(_)) if !self.is_machine() => {
+                    self.v1_report_fallback.store(true, Ordering::Relaxed);
+                    self.post_v1_query(id, V1_PUSH, traffic).await
+                }
+                Err(error) => Err(error),
+            }
+        })
     }
 
     fn online<'a>(&'a self, id: u64, alive: &'a BTreeMap<u64, Vec<IpAddr>>) -> PanelFuture<'a, ()> {
         Box::pin(async move {
+            if !self.is_machine() && self.v1_report_fallback.load(Ordering::Relaxed) {
+                return self
+                    .post_v1_query(id, V1_ALIVE, alive)
+                    .await
+                    .map_err(report_error);
+            }
             let online = alive.iter().map(|(&id, ips)| (id, ips.len())).collect();
-            self.post(Some(id), REPORT, Online { alive, online })
+            match self
+                .post(Some(id), V2_REPORT, Online { alive, online })
                 .await
-                .map_err(report_error)
+            {
+                Ok(()) => Ok(()),
+                Err(TrafficError::NotApplied(_)) if !self.is_machine() => {
+                    self.v1_report_fallback.store(true, Ordering::Relaxed);
+                    self.post_v1_query(id, V1_ALIVE, alive)
+                        .await
+                        .map_err(report_error)
+                }
+                Err(error) => Err(report_error(error)),
+            }
         })
     }
 }
@@ -369,5 +597,154 @@ async fn decode<T: DeserializeOwned + Send + 'static>(response: reqwest::Respons
         tokio::task::spawn_blocking(parse).await?
     } else {
         parse()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    async fn start_mock_panel(
+        handler: impl Fn(String) -> (u16, &'static str) + Send + Sync + 'static,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (status, body) = handler(req);
+                    let status_text = if status == 200 { "OK" } else { "Not Found" };
+                    let response = format!(
+                        "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn node_mode_fetches_v1_config_and_falls_back_for_reports() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen.clone();
+        let url = start_mock_panel(move |req| {
+            let line = req.lines().next().unwrap_or("").to_owned();
+            seen_clone.lock().unwrap().push(line.clone());
+            if line.starts_with("GET /api/v1/server/UniProxy/config?") {
+                assert!(line.contains("routing_format=oxrift-v1"));
+                assert!(line.contains("dns_format=oxrift-v1"));
+                assert!(line.contains("geodata_format=oxrift-v2"));
+                (
+                    200,
+                    r#"{"protocol":"vless","server_port":443,"tls":0,"oxrift_routing":{"schema_version":1,"outbounds":{"direct":{"protocol":"direct"},"block":{"protocol":"reject"}},"routing":{"rules":[{"match":{"domain_wildcards":["*.ads.test"]},"outbound":"block"}],"default_outbound":"direct"}},"base_config":{"pull_interval":60,"push_interval":60}}"#,
+                )
+            } else if line.starts_with("GET /api/v1/server/UniProxy/user?") {
+                (
+                    200,
+                    r#"{"users":[{"id":1,"uuid":"4b39503a-89ba-4e56-912b-99a97345983a","speed_limit":100,"device_limit":2}]}"#,
+                )
+            } else if line.starts_with("POST /api/v2/server/report") {
+                (404, r#"{"message":"not found"}"#)
+            } else if line.starts_with("POST /api/v1/server/UniProxy/push?")
+                || line.starts_with("POST /api/v1/server/UniProxy/alive?")
+                || line.starts_with("POST /api/v1/server/UniProxy/status?")
+            {
+                (200, r#"{"data":true}"#)
+            } else {
+                (404, "{}")
+            }
+        })
+        .await;
+
+        let panel = Xboard::new_node(
+            &url,
+            Some("vless".into()),
+            "secret-token".into(),
+            BTreeMap::new(),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let Update::Changed { value: node, .. } = panel.node(5, None).await.unwrap() else {
+            panic!("expected node config");
+        };
+        assert!(node.mptcp);
+        assert!(node.routing.is_some());
+
+        let Update::Changed { value: users, .. } = panel.users(5, None).await.unwrap() else {
+            panic!("expected user list");
+        };
+        assert_eq!(users.specs.len(), 1);
+
+        let traffic = BTreeMap::from([(1u64, [100u64, 200u64])]);
+        panel
+            .traffic(5, &traffic)
+            .await
+            .map_err(report_error)
+            .unwrap();
+
+        let alive = BTreeMap::from([(1u64, vec!["203.0.113.10".parse().unwrap()])]);
+        panel.online(5, &alive).await.unwrap();
+
+        panel
+            .node_status(
+                5,
+                MachineStatus {
+                    cpu: 12.5,
+                    mem: Usage {
+                        total: 1000,
+                        used: 500,
+                    },
+                    swap: None,
+                    disk: None,
+                    net: Some(NetSpeed {
+                        in_speed: 1024.0,
+                        out_speed: 2048.0,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let calls = seen.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("/api/v1/server/UniProxy/config")
+                    && c.contains("node_type=vless"))
+        );
+        assert!(calls.iter().any(|c| c.contains("/api/v2/server/report")));
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("/api/v1/server/UniProxy/push"))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("/api/v1/server/UniProxy/alive"))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("/api/v1/server/UniProxy/status"))
+        );
     }
 }

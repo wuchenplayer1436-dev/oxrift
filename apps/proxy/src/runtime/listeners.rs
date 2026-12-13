@@ -31,16 +31,17 @@ pub(super) enum Bound {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum SocketKind {
-    Tcp,
+    Tcp { mptcp: bool },
     MieruUdp,
     Mkcp,
     Quic,
-    HttpProxy { tcp: bool, udp: bool },
+    HttpProxy { tcp: bool, udp: bool, mptcp: bool },
     Tproxy { tcp: bool, udp: bool },
 }
 
 impl SocketKind {
     pub fn for_node(node: &NodeState) -> Self {
+        let mptcp = node.mptcp || proxy_core::network::outbound::default_mptcp();
         if let Some((_, config)) = &node.tproxy {
             Self::Tproxy {
                 tcp: config.network.contains(&proxy_config::TproxyNetwork::Tcp),
@@ -50,11 +51,13 @@ impl SocketKind {
             Self::HttpProxy {
                 tcp: naive.http2,
                 udp: naive.http3.is_some(),
+                mptcp,
             }
         } else if let Some(masque) = &node.masque {
             Self::HttpProxy {
                 tcp: masque.http2,
                 udp: masque.http3.is_some(),
+                mptcp,
             }
         } else if node
             .ingress
@@ -71,7 +74,7 @@ impl SocketKind {
         } else if node.quic.is_some() || node.quic_transport.is_some() {
             Self::Quic
         } else {
-            Self::Tcp
+            Self::Tcp { mptcp }
         }
     }
 }
@@ -80,11 +83,13 @@ impl Bound {
     pub async fn bind(address: SocketAddr, node: &NodeState) -> Result<Self> {
         Ok(match SocketKind::for_node(node) {
             #[cfg(target_os = "linux")]
-            SocketKind::Tcp if node.protocol == proxy_config::Protocol::Redirect => {
+            SocketKind::Tcp { .. } if node.protocol == proxy_config::Protocol::Redirect => {
                 Self::Tcp(super::transparent::listen_tcp(address, false)?)
             }
-            SocketKind::Tcp => Self::Tcp(TcpListener::bind(address).await?),
-            SocketKind::HttpProxy { tcp, .. } => {
+            SocketKind::Tcp { mptcp } => {
+                Self::Tcp(proxy_core::network::outbound::listen_tcp(address, mptcp)?)
+            }
+            SocketKind::HttpProxy { tcp, mptcp, .. } => {
                 let http3 = node
                     .naive
                     .as_ref()
@@ -95,7 +100,7 @@ impl Bound {
                             .and_then(|server| server.http3.as_ref())
                     });
                 let tcp = if tcp {
-                    Some(TcpListener::bind(address).await?)
+                    Some(proxy_core::network::outbound::listen_tcp(address, mptcp)?)
                 } else {
                     None
                 };
@@ -232,11 +237,43 @@ async fn serve_tcp(
                         let shared = shared.clone();
                         let cancellation = cancellation.clone();
                         carriers.spawn(async move {
+                            let mut socket = socket;
+                            let mut peer = peer;
                             let node = states.borrow().clone();
                             let Some(ingress) = &node.ingress else { return; };
                             let local = (node.protocol == proxy_config::Protocol::Socks5 || node.router.needs_origin())
                                 .then(|| socket.local_addr().ok())
                                 .flatten();
+                            if node.accept_proxy_protocol {
+                                if !node.proxy_protocol_trusted_cidrs.is_empty()
+                                    && !node
+                                        .proxy_protocol_trusted_cidrs
+                                        .iter()
+                                        .any(|cidr| cidr.contains(&peer.ip().to_canonical()))
+                                {
+                                    log::debug!(
+                                        "rejected PROXY protocol connection from untrusted peer {peer}"
+                                    );
+                                    return;
+                                }
+                                match timeout(
+                                    shared.handshake,
+                                    proxy_core::transport::proxy_protocol::accept(&mut socket),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(Some(proxied))) => peer = proxied,
+                                    Ok(Ok(None)) => {}
+                                    Ok(Err(error)) => {
+                                        log::debug!("PROXY protocol from {peer}: {error:#}");
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        log::debug!("PROXY protocol timeout from {peer}");
+                                        return;
+                                    }
+                                }
+                            }
                             let accepted = timeout(shared.handshake, ingress.accept(socket, shared.handshake)).await;
                             let origin = node.tproxy.as_ref().map(|(listen, _)| listen.ip())
                                 .or_else(|| local.map(|address| address.ip()));

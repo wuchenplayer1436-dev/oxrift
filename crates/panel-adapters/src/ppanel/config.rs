@@ -314,6 +314,8 @@ impl Protocol {
             },
             decryption,
             multiplex,
+            mptcp: false,
+            accept_proxy_protocol: false,
             routing,
             tuic: None,
             security,

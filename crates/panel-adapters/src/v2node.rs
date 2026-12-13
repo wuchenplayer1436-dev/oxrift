@@ -1,5 +1,3 @@
-mod routing;
-
 use std::{collections::BTreeMap, net::IpAddr, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -247,7 +245,7 @@ struct NodeResponse {
     encryption_settings: Value,
     #[serde(default)]
     routes: Vec<Value>,
-    #[serde(default, deserialize_with = "routing::deserialize")]
+    #[serde(default, deserialize_with = "crate::oxrift_routing::deserialize")]
     oxrift_routing: Option<RoutingPolicy>,
     oxrift_multiplex: Option<MultiplexInbound>,
     base_config: BaseConfig,
@@ -268,6 +266,8 @@ impl NodeResponse {
             base: self.base_config,
             decryption,
             multiplex: self.oxrift_multiplex,
+            mptcp: false,
+            accept_proxy_protocol: false,
             routing: self.oxrift_routing,
             tuic: self.oxrift_tuic,
             security: None,

@@ -49,6 +49,9 @@ pub struct Binding {
     pub adapter: Arc<dyn Panel>,
     pub id: u64,
     pub max_staleness: Duration,
+    pub mptcp_default: bool,
+    pub proxy_protocol_trusted_cidrs: Vec<ipnet::IpNet>,
+    pub users: Option<Arc<Users>>,
     pub admission: Option<Arc<dyn DeviceAdmission>>,
     pub applied: Option<Arc<Mutex<Applied>>>,
 }
@@ -117,7 +120,9 @@ async fn run(
     stop: CancellationToken,
     refresh: Option<Arc<tokio::sync::Notify>>,
 ) {
-    let users = Arc::new(Users::managed().with_device_admission(binding.admission.clone()));
+    let users = binding.users.clone().unwrap_or_else(|| {
+        Arc::new(Users::managed().with_device_admission(binding.admission.clone()))
+    });
     let mut accounts = Accounts {
         users: users.clone(),
         ..Default::default()
@@ -241,6 +246,15 @@ async fn sync(
                     node.push_interval,
                     node.report_min_bytes,
                 );
+                let routing_summary = node.routing.as_ref().map(|policy| {
+                    (
+                        policy.routing.rules.len(),
+                        policy.outbounds.len(),
+                        policy.routing.default_outbound.clone(),
+                        policy.dns.is_some(),
+                        policy.geodata.is_some(),
+                    )
+                });
                 let (router, geo_change) = geodata
                     .prepare(
                         node.routing.take(),
@@ -249,6 +263,13 @@ async fn sync(
                     )
                     .await?;
                 apply(binding, shared, accounts, last_sync, running, node, router).await?;
+                if let Some((rules, outbounds, default_outbound, has_dns, has_geo)) = routing_summary
+                {
+                    log::info!(
+                        "{}: routing policy applied (rules={rules}, outbounds={outbounds}, default={default_outbound}, dns={has_dns}, geodata={has_geo})",
+                        binding.name
+                    );
+                }
                 if let Some(change) = geo_change {
                     geodata.activate(change, &shared.shutdown).await;
                 }
@@ -272,6 +293,9 @@ async fn sync(
                 | NodeProtocol::Trojan
                 | NodeProtocol::Vmess
                 | NodeProtocol::Mieru(_)
+                | NodeProtocol::Socks5
+                | NodeProtocol::Http
+                | NodeProtocol::Naive
         )
     {
         // A policy failure must not hold back the listener's user keys.
@@ -388,17 +412,39 @@ async fn apply(
     } else {
         None
     };
-    let mut ingress = if quic.is_some() || (quic_transport.is_some() && !xhttp_h3) {
+    let naive = if matches!(node.protocol, NodeProtocol::Naive) {
+        let pem = tls
+            .as_deref()
+            .map(|pem| (pem.certificate.as_bytes(), pem.private_key.as_bytes()));
+        Some(super::naive::managed(users, pem, live, &node.tls_alpn)?)
+    } else {
+        None
+    };
+    let mut ingress = if quic.is_some()
+        || (quic_transport.is_some() && !xhttp_h3)
+        || naive.as_ref().is_some_and(|server| !server.http2)
+    {
         None
     } else {
+        let effective_alpn: Vec<String> = if naive.is_some() {
+            vec!["h2".to_owned()]
+        } else {
+            node.tls_alpn.clone()
+        };
         Some(match &node.security {
-            NodeSecurity::Tls(TlsIdentity::Acme(_)) => Ingress::with_live(
+            NodeSecurity::Tls(TlsIdentity::Acme(_)) => Ingress::with_live_alpn(
                 node.transport.clone(),
                 live.context("missing managed ACME certificate")?,
+                &effective_alpn,
             )?,
             NodeSecurity::Tls(_) => {
                 let pem = tls.as_deref().context("managed TLS identity is missing")?;
-                Ingress::with_pem(node.transport.clone(), &pem.certificate, &pem.private_key)?
+                Ingress::with_pem_alpn(
+                    node.transport.clone(),
+                    &pem.certificate,
+                    &pem.private_key,
+                    &effective_alpn,
+                )?
             }
             NodeSecurity::Reality {
                 target,
@@ -419,6 +465,8 @@ async fn apply(
             )?,
         })
     };
+    let credentials = matches!(node.protocol, NodeProtocol::Socks5 | NodeProtocol::Http)
+        .then(|| super::passwords::Named::managed(users));
     let anytls = match &node.protocol {
         NodeProtocol::Anytls { padding_scheme } => Some(super::anytls::InboundConfig::managed(
             users,
@@ -453,6 +501,9 @@ async fn apply(
         NodeProtocol::Mieru(_) => (Protocol::Mieru, None, None),
         NodeProtocol::Vmess => (Protocol::Vmess, None, None),
         NodeProtocol::Trojan => (Protocol::Trojan, None, None),
+        NodeProtocol::Socks5 => (Protocol::Socks5, None, None),
+        NodeProtocol::Http => (Protocol::Http, None, None),
+        NodeProtocol::Naive => (Protocol::Naive, None, None),
         NodeProtocol::Hysteria2 { .. } => (Protocol::Hysteria2, None, None),
         NodeProtocol::Tuic(_) => (Protocol::Tuic, None, None),
         NodeProtocol::Anytls { .. } => (Protocol::Anytls, None, None),
@@ -531,7 +582,7 @@ async fn apply(
         vmess,
         snell: None,
         masque: None,
-        naive: None,
+        naive,
         mieru,
         users: users.clone(),
         router,
@@ -541,7 +592,10 @@ async fn apply(
         multiplex: Default::default(),
         xudp: Default::default(),
         udp_over_tcp: false,
-        credentials: None,
+        mptcp: node.mptcp || binding.mptcp_default,
+        accept_proxy_protocol: node.accept_proxy_protocol,
+        proxy_protocol_trusted_cidrs: binding.proxy_protocol_trusted_cidrs.clone(),
+        credentials,
         staleness: Some((last_sync.clone(), binding.max_staleness)),
     };
     if let Some(current) = running.as_mut().filter(|current| {

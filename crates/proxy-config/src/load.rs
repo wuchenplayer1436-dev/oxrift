@@ -108,6 +108,29 @@ pub fn load(path: &Path) -> Result<Config> {
                 }
                 &panel.max_user_staleness
             }
+            RemoteConfig::Xbnode(XboardMode::Node(panel)) => {
+                ensure!(
+                    panel.node_id.is_none() || panel.node_ids.is_empty(),
+                    "{field} accepts either node_id or node_ids"
+                );
+                let node_ids = panel.resolved_node_ids();
+                ensure!(!node_ids.is_empty(), "{field}.node_ids is empty");
+                let mut ids = HashSet::new();
+                for id in node_ids {
+                    ensure!(
+                        id > 0 && ids.insert(id),
+                        "invalid or duplicate ID in {field}.node_ids"
+                    );
+                }
+                for id in panel.tls_certificates.keys() {
+                    ensure!(
+                        id.parse::<u64>()
+                            .is_ok_and(|value| value > 0 && value.to_string() == *id),
+                        "{field}.tls_certificates keys must be positive node IDs"
+                    );
+                }
+                &panel.max_user_staleness
+            }
         };
         if let Some(value) = max_user_staleness {
             parse_duration(value).with_context(|| format!("{field}.max_user_staleness"))?;
@@ -168,6 +191,9 @@ impl ProxyConfig {
                             && inbound.naive.is_none()
                             && inbound.mieru.is_none()
                             && inbound.multiplex.is_none()
+                            && !inbound.mptcp
+                            && !inbound.accept_proxy_protocol
+                            && inbound.proxy_protocol_trusted_cidrs.is_empty()
                             && matches!(inbound.transport, Transport::Raw)
                             && matches!(inbound.security, Security::None),
                         "inbounds.{name} uses unsupported TUN settings"
@@ -410,6 +436,52 @@ impl SecretValue {
         match self {
             Self::Literal(value) => Ok(value.clone()),
             Self::Reference(reference) => reference.read(base),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_xboard_node_machine_and_mptcp_config() {
+        let yaml = r#"
+schema_version: 2
+relay:
+  mptcp: true
+remote_configs:
+  xb_machine:
+    interface: xbnode
+    mode: machine
+    url: https://panel.example.com
+    machine_id: 7
+    token: "machine-token"
+    mptcp: true
+  xb_node:
+    interface: xbnode
+    mode: node
+    url: https://panel.example.com
+    node_id: 12
+    node_type: vless
+    token: "node-token"
+    mptcp: true
+"#;
+        let dir = std::env::temp_dir().join(format!("oxrift-cfg-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oxrift.yaml");
+        fs::write(&path, yaml).unwrap();
+        let config = load(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(config.relay.mptcp);
+        match config.remote_configs.get("xb_node").unwrap() {
+            RemoteConfig::Xbnode(XboardMode::Node(node)) => {
+                assert_eq!(node.resolved_node_ids(), vec![12]);
+                assert_eq!(node.node_type.as_deref(), Some("vless"));
+                assert!(node.mptcp);
+            }
+            _ => panic!("expected xbnode node mode"),
         }
     }
 }

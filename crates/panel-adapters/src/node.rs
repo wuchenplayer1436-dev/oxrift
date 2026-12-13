@@ -17,6 +17,8 @@ pub(crate) struct NodeOptions {
     pub base: BaseConfig,
     pub decryption: Option<EncryptionProfile>,
     pub multiplex: Option<MultiplexInbound>,
+    pub mptcp: bool,
+    pub accept_proxy_protocol: bool,
     pub routing: Option<RoutingPolicy>,
     pub tuic: Option<Congestion>,
     pub security: Option<NodeSecurity>,
@@ -27,11 +29,13 @@ pub(crate) struct NodeSettings {
     pub protocol: String,
     cipher: Option<String>,
     server_key: Option<String>,
+    #[serde(deserialize_with = "de_u16_weak")]
     server_port: u16,
     listen_ip: Option<String>,
     pub network: Option<String>,
     #[serde(default, alias = "networkSettings")]
     pub network_settings: Value,
+    #[serde(default, deserialize_with = "de_opt_u8_weak")]
     pub tls: Option<u8>,
     #[serde(default)]
     pub tls_settings: Value,
@@ -40,12 +44,14 @@ pub(crate) struct NodeSettings {
     down_mbps: Option<PanelBandwidth>,
     ignore_client_bandwidth: Option<bool>,
     obfs: Option<String>,
+    #[serde(alias = "obfs-password")]
     obfs_password: Option<String>,
     congestion_control: Option<String>,
     zero_rtt_handshake: Option<bool>,
     #[serde(default)]
     padding_scheme: Value,
     user_hint_is_mandatory: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_u16_weak")]
     mtu: Option<u16>,
     pub traffic_pattern: Option<String>,
 }
@@ -69,10 +75,102 @@ impl PanelBandwidth {
 
 #[derive(Clone, Copy, Deserialize)]
 pub(crate) struct BaseConfig {
+    #[serde(default, deserialize_with = "de_u64_weak")]
     pub pull_interval: u64,
+    #[serde(default, deserialize_with = "de_u64_weak")]
     pub push_interval: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u64_weak")]
     pub(crate) node_report_min_traffic: u64,
+}
+
+fn de_u16_weak<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or_else(|| serde::de::Error::custom("invalid u16")),
+        Value::String(s) => s
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| serde::de::Error::custom("invalid u16 string")),
+        _ => Err(serde::de::Error::custom(
+            "expected integer or numeric string",
+        )),
+    }
+}
+
+fn de_opt_u16_weak<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("invalid u16")),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u16>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom("invalid u16 string")),
+        _ => Err(serde::de::Error::custom(
+            "expected integer or numeric string",
+        )),
+    }
+}
+
+pub(crate) fn de_opt_u8_weak<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(u8::from(b))),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("invalid u8")),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u8>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom("invalid u8 string")),
+        _ => Err(serde::de::Error::custom(
+            "expected integer or numeric string",
+        )),
+    }
+}
+
+fn de_u64_weak<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Null => Ok(0),
+        Value::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| serde::de::Error::custom("invalid u64")),
+        Value::String(s) if s.trim().is_empty() => Ok(0),
+        Value::String(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| serde::de::Error::custom("invalid u64 string")),
+        _ => Err(serde::de::Error::custom(
+            "expected integer or numeric string",
+        )),
+    }
 }
 
 fn decode_anytls_padding(value: Value) -> Result<Option<String>> {
@@ -93,6 +191,8 @@ impl NodeSettings {
             base,
             decryption,
             multiplex,
+            mptcp,
+            accept_proxy_protocol,
             routing,
             tuic,
             security,
@@ -104,6 +204,9 @@ impl NodeSettings {
         let protocol = match self.protocol.as_str() {
             "trojan" => NodeProtocol::Trojan,
             "vmess" => NodeProtocol::Vmess,
+            "socks" | "socks5" => NodeProtocol::Socks5,
+            "http" => NodeProtocol::Http,
+            "naive" => NodeProtocol::Naive,
             "mieru" => {
                 let network = match self.network.as_deref() {
                     None | Some("tcp") => proxy_config::MieruNetwork::Tcp,
@@ -233,10 +336,25 @@ impl NodeSettings {
             "quic" => Transport::Quic,
             "tcp" | "raw" | "" => Transport::Raw,
             "kcp" | "mkcp" => Transport::Mkcp(mkcp::decode(&self.network_settings)?),
-            "ws" | "websocket" => Transport::Ws {
-                path: path(),
-                host: None,
-            },
+            "ws" | "websocket" => {
+                let host = self
+                    .network_settings
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        self.network_settings
+                            .get("headers")
+                            .and_then(Value::as_object)
+                            .and_then(|h| {
+                                h.get("Host")
+                                    .or_else(|| h.get("host"))
+                                    .and_then(Value::as_str)
+                            })
+                    })
+                    .filter(|host| !host.is_empty())
+                    .map(str::to_owned);
+                Transport::Ws { path: path(), host }
+            }
             "xhttp" => Transport::Xhttp(decode_xhttp(
                 &self.network_settings,
                 &self.tls_settings,
@@ -260,10 +378,22 @@ impl NodeSettings {
                 settings.validate()?;
                 Transport::HttpUpgrade(settings)
             }
-            "h2" | "http" => Transport::H2 {
-                path: path(),
-                hosts: Vec::new(),
-            },
+            "h2" | "http" => {
+                let hosts = match self.network_settings.get("host") {
+                    Some(Value::String(host)) if !host.is_empty() => vec![host.clone()],
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|h| !h.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                Transport::H2 {
+                    path: path(),
+                    hosts,
+                }
+            }
             "grpc" => {
                 let service_name = self
                     .network_settings
@@ -316,6 +446,22 @@ impl NodeSettings {
             "managed AnyTLS requires its native TCP transport and TLS"
         );
         ensure!(
+            !matches!(protocol, NodeProtocol::Naive)
+                || matches!(transport, Transport::Raw) && matches!(security, NodeSecurity::Tls(_)),
+            "managed Naive requires RAW transport and TLS"
+        );
+        ensure!(
+            !matches!(protocol, NodeProtocol::Socks5)
+                || matches!(transport, Transport::Raw) && matches!(security, NodeSecurity::None),
+            "managed SOCKS5 uses a plain TCP listener"
+        );
+        ensure!(
+            !matches!(protocol, NodeProtocol::Http)
+                || matches!(transport, Transport::Raw)
+                    && matches!(security, NodeSecurity::None | NodeSecurity::Tls(_)),
+            "managed HTTP supports RAW transport with plain TCP or TLS"
+        );
+        ensure!(
             !transport.is_xhttp_h3() || matches!(security, NodeSecurity::Tls(_)),
             "managed XHTTP HTTP/3 requires TLS"
         );
@@ -347,6 +493,21 @@ impl NodeSettings {
             );
             settings.stream_limit().context("oxrift_multiplex")?;
         }
+        let tls_alpn = match self.tls_settings.get("alpn") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            Some(Value::String(value)) if !value.is_empty() => value
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
         Ok(Node {
             listen: SocketAddr::new(
                 self.listen_ip
@@ -359,8 +520,11 @@ impl NodeSettings {
             ),
             transport,
             security,
+            tls_alpn,
             protocol,
             multiplex,
+            mptcp,
+            accept_proxy_protocol,
             routing,
             pull_interval: Duration::from_secs(base.pull_interval),
             push_interval: Duration::from_secs(base.push_interval),

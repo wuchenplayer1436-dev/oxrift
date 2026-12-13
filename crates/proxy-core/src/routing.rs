@@ -125,6 +125,7 @@ impl UdpRoute {
 struct ConfiguredOutbound {
     protocol: RouteOutbound,
     policy: Option<Arc<Policy>>,
+    mptcp: bool,
 }
 
 impl ConfiguredOutbound {
@@ -334,13 +335,21 @@ impl Router {
                     .send_through
                     .take()
                     .map(|value| Arc::new(Policy::from(value)));
+                let mptcp = config.mptcp;
                 ensure!(
                     config.protocol != Protocol::Reject || policy.is_none(),
                     "outbound {name}: sendThrough requires a network connection"
                 );
                 let protocol = RouteOutbound::new(config, base, resolver.nodes())
                     .with_context(|| format!("outbound {name}"))?;
-                Ok((name, Arc::new(ConfiguredOutbound { protocol, policy })))
+                Ok((
+                    name,
+                    Arc::new(ConfiguredOutbound {
+                        protocol,
+                        policy,
+                        mptcp,
+                    }),
+                ))
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -442,24 +451,29 @@ impl Router {
         let bind = outbound.map_or(Ok(Source::default()), |outbound| {
             outbound.source(Some(source))
         })?;
-        bind.scope(async {
-            match outbound
-                .map(|outbound| &outbound.protocol)
-                .unwrap_or(&RouteOutbound::Direct)
-            {
-                RouteOutbound::Direct => {
-                    let stream = if addresses.is_empty() {
-                        self.resolver.tcp(target, ipv4).await?
-                    } else {
-                        crate::network::outbound::tcp_any(&addresses).await?
-                    };
-                    stream.set_nodelay(true)?;
-                    Ok(Box::new(stream) as Stream)
+        let mptcp = outbound.is_some_and(|outbound| outbound.mptcp)
+            || crate::network::outbound::default_mptcp();
+        crate::network::outbound::with_mptcp(
+            mptcp,
+            bind.scope(async {
+                match outbound
+                    .map(|outbound| &outbound.protocol)
+                    .unwrap_or(&RouteOutbound::Direct)
+                {
+                    RouteOutbound::Direct => {
+                        let stream = if addresses.is_empty() {
+                            self.resolver.tcp(target, ipv4).await?
+                        } else {
+                            crate::network::outbound::tcp_any(&addresses).await?
+                        };
+                        stream.set_nodelay(true)?;
+                        Ok(Box::new(stream) as Stream)
+                    }
+                    RouteOutbound::Reject => bail!("rejected by routing"),
+                    proxy => proxy.connect_tcp(target).await,
                 }
-                RouteOutbound::Reject => bail!("rejected by routing"),
-                proxy => proxy.connect_tcp(target).await,
-            }
-        })
+            }),
+        )
         .await
     }
 
@@ -1042,9 +1056,12 @@ impl RouteOutbound {
 impl ProxyDial for ConfiguredOutbound {
     fn tcp(&self, target: Destination) -> BoxFuture<'_, Result<Stream>> {
         Box::pin(async move {
-            self.source(None)?
-                .scope(self.protocol.connect_tcp(&target))
-                .await
+            let mptcp = self.mptcp || crate::network::outbound::default_mptcp();
+            crate::network::outbound::with_mptcp(
+                mptcp,
+                self.source(None)?.scope(self.protocol.connect_tcp(&target)),
+            )
+            .await
         })
     }
 

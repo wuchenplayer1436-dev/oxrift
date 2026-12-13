@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use panel_adapters::{Panel, V2Node, Xboard, ppanel::Ppanel};
-use proxy_config::{RemoteConfig, XboardMode};
+use proxy_config::{GeoData, GeoSource, RemoteConfig, XboardMode};
 use tokio::task::JoinHandle;
 
 use super::{
@@ -15,13 +15,14 @@ use super::{
     Binding, certificate_directory,
     ppanel::Server,
     traffic_cache,
-    xbnode::Machine,
+    xbnode::{Machine, NodeRunner},
 };
 
 #[derive(Default)]
 pub(crate) struct Sources {
     nodes: Vec<Binding>,
     machines: Vec<Machine>,
+    xboard_nodes: Vec<NodeRunner>,
     ppanel_servers: Vec<Server>,
 }
 
@@ -31,6 +32,8 @@ pub(super) struct NodeSource {
     url: String,
     proxy: Option<reqwest::Proxy>,
     max_staleness: Duration,
+    mptcp: bool,
+    proxy_protocol_trusted_cidrs: Vec<ipnet::IpNet>,
 }
 
 impl NodeSource {
@@ -40,6 +43,8 @@ impl NodeSource {
         url: String,
         proxy: Option<reqwest::Proxy>,
         max_user_staleness: Option<&str>,
+        mptcp: bool,
+        proxy_protocol_trusted_cidrs: Vec<ipnet::IpNet>,
     ) -> Result<Self> {
         Ok(Self {
             config: config.to_owned(),
@@ -50,6 +55,8 @@ impl NodeSource {
                 Ok(Duration::from_secs(30 * 60)),
                 proxy_config::parse_duration,
             )?,
+            mptcp,
+            proxy_protocol_trusted_cidrs,
         })
     }
 
@@ -69,6 +76,9 @@ impl NodeSource {
             adapter,
             id,
             max_staleness: self.max_staleness,
+            mptcp_default: self.mptcp,
+            proxy_protocol_trusted_cidrs: self.proxy_protocol_trusted_cidrs.clone(),
+            users: None,
             admission: None,
             applied: None,
         }
@@ -99,6 +109,7 @@ impl Sources {
     ) -> Result<Self> {
         let mut sources = Self::default();
         let mut machines = HashSet::new();
+        let mut xboard_node_keys = HashSet::new();
         let mut ppanel_servers = HashSet::new();
         let directory = path.parent().unwrap_or_else(|| Path::new("."));
         for (name, binding) in bindings {
@@ -119,6 +130,8 @@ impl Sources {
                         panel.origin(),
                         proxy.clone(),
                         binding.max_user_staleness.as_deref(),
+                        binding.mptcp,
+                        Vec::new(),
                     )
                     .with_context(|| format!("{field}.max_user_staleness"))?;
                     for id in binding.node_ids {
@@ -154,6 +167,8 @@ impl Sources {
                             panel.url().to_owned(),
                             proxy.clone(),
                             binding.max_user_staleness.as_deref(),
+                            binding.mptcp,
+                            Vec::new(),
                         )
                         .with_context(|| format!("{field}.max_user_staleness"))?;
                         sources
@@ -172,6 +187,9 @@ impl Sources {
                         certificate.private_key_file =
                             directory.join(&certificate.private_key_file);
                     }
+                    let geodata = binding
+                        .geodata
+                        .map(|geo| resolve_geodata_paths(geo, directory));
                     let panel = Arc::new(
                         Xboard::new(
                             &binding.url,
@@ -179,6 +197,8 @@ impl Sources {
                             token,
                             binding.tls_certificates,
                             proxy.clone(),
+                            binding.mptcp,
+                            geodata,
                         )
                         .with_context(|| format!("{field}.url"))?,
                     );
@@ -192,9 +212,70 @@ impl Sources {
                         panel.url().to_owned(),
                         proxy.clone(),
                         binding.max_user_staleness.as_deref(),
+                        binding.mptcp,
+                        binding.proxy_protocol_trusted_cidrs,
                     )
                     .with_context(|| format!("{field}.max_user_staleness"))?;
                     sources.machines.push(Machine::new(panel, source));
+                }
+                RemoteConfig::Xbnode(XboardMode::Node(mut binding)) => {
+                    let token = binding
+                        .token
+                        .read(directory)
+                        .with_context(|| format!("{field}.token"))?;
+                    for certificate in binding.tls_certificates.values_mut() {
+                        certificate.certificate_file =
+                            directory.join(&certificate.certificate_file);
+                        certificate.private_key_file =
+                            directory.join(&certificate.private_key_file);
+                    }
+                    let geodata = binding
+                        .geodata
+                        .take()
+                        .map(|geo| resolve_geodata_paths(geo, directory));
+                    let node_ids = binding.resolved_node_ids();
+                    let panel = Arc::new(
+                        Xboard::new_node(
+                            &binding.url,
+                            binding.node_type,
+                            token,
+                            binding.tls_certificates,
+                            proxy.clone(),
+                            binding.mptcp,
+                            geodata,
+                        )
+                        .with_context(|| format!("{field}.url"))?,
+                    );
+                    let source = NodeSource::new(
+                        path,
+                        format!("xbnode/{name}"),
+                        panel.url().to_owned(),
+                        proxy.clone(),
+                        binding.max_user_staleness.as_deref(),
+                        binding.mptcp,
+                        binding.proxy_protocol_trusted_cidrs,
+                    )
+                    .with_context(|| format!("{field}.max_user_staleness"))?;
+                    for id in node_ids {
+                        ensure!(
+                            xboard_node_keys.insert((panel.url().to_owned(), id)),
+                            "{field} duplicates an Xboard node binding"
+                        );
+                        let node_source = NodeSource {
+                            config: source.config.clone(),
+                            name: source.name.clone(),
+                            url: source.url.clone(),
+                            proxy: source.proxy.clone(),
+                            max_staleness: source.max_staleness,
+                            mptcp: source.mptcp,
+                            proxy_protocol_trusted_cidrs: source
+                                .proxy_protocol_trusted_cidrs
+                                .clone(),
+                        };
+                        sources
+                            .xboard_nodes
+                            .push(NodeRunner::new(panel.clone(), node_source, id));
+                    }
                 }
             }
         }
@@ -202,12 +283,19 @@ impl Sources {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.machines.is_empty() && self.ppanel_servers.is_empty()
+        self.nodes.is_empty()
+            && self.machines.is_empty()
+            && self.xboard_nodes.is_empty()
+            && self.ppanel_servers.is_empty()
     }
 
     pub(crate) fn start(self, shared: &Arc<Shared>) -> Vec<JoinHandle<()>> {
-        let mut tasks =
-            Vec::with_capacity(self.nodes.len() + self.machines.len() + self.ppanel_servers.len());
+        let mut tasks = Vec::with_capacity(
+            self.nodes.len()
+                + self.machines.len()
+                + self.xboard_nodes.len()
+                + self.ppanel_servers.len(),
+        );
         for binding in self.nodes {
             tasks.push(tokio::spawn(super::run(
                 binding,
@@ -219,9 +307,24 @@ impl Sources {
         for machine in self.machines {
             tasks.push(tokio::spawn(machine.run(shared.clone())));
         }
+        for node in self.xboard_nodes {
+            tasks.push(tokio::spawn(node.run(shared.clone())));
+        }
         for server in self.ppanel_servers {
             tasks.push(tokio::spawn(server.run(shared.clone())));
         }
         tasks
     }
+}
+
+fn resolve_geodata_paths(mut geodata: GeoData, directory: &Path) -> GeoData {
+    for source in [&mut geodata.geosite, &mut geodata.geoip]
+        .into_iter()
+        .flatten()
+    {
+        if let GeoSource::File { file } = source {
+            *file = directory.join(&*file);
+        }
+    }
+    geodata
 }

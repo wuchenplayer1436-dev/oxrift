@@ -3,6 +3,7 @@ pub(crate) mod h3_qpack_backend;
 pub(crate) mod http2;
 mod http_upgrade;
 mod mkcp;
+pub mod proxy_protocol;
 pub mod quic;
 mod websocket;
 mod xhttp;
@@ -82,7 +83,16 @@ impl Ingress {
     }
 
     pub fn with_pem(transport: Transport, certificate: &str, key: &str) -> Result<Self> {
-        let tls = tls::accept_pem(certificate.as_bytes(), key.as_bytes(), &transport, &[])?;
+        Self::with_pem_alpn(transport, certificate, key, &[])
+    }
+
+    pub fn with_pem_alpn(
+        transport: Transport,
+        certificate: &str,
+        key: &str,
+        alpn: &[String],
+    ) -> Result<Self> {
+        let tls = tls::accept_pem(certificate.as_bytes(), key.as_bytes(), &transport, alpn)?;
         Self::with_acceptor(transport, tls)
     }
 
@@ -90,7 +100,15 @@ impl Ingress {
         transport: Transport,
         live: &Arc<crate::security::LiveCertificate>,
     ) -> Result<Self> {
-        let tls = tls::accept_live(live, &transport, &[]);
+        Self::with_live_alpn(transport, live, &[])
+    }
+
+    pub fn with_live_alpn(
+        transport: Transport,
+        live: &Arc<crate::security::LiveCertificate>,
+        alpn: &[String],
+    ) -> Result<Self> {
+        let tls = tls::accept_live(live, &transport, alpn);
         Self::with_acceptor(transport, tls)
     }
 

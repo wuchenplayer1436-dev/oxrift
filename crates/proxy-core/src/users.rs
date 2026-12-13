@@ -31,6 +31,15 @@ pub struct UserSpec {
 
 pub trait DeviceAdmission: Send + Sync {
     fn admit(&self, uid: u64, ip: IpAddr) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
+
+    fn admit_with_limit(
+        &self,
+        uid: u64,
+        ip: IpAddr,
+        _device_limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        self.admit(uid, ip)
+    }
 }
 
 #[derive(Default)]
@@ -109,7 +118,9 @@ impl Users {
         if user.spec.device_limit > 0
             && let Some(admission) = &self.admission
         {
-            admission.admit(user.spec.uid, ip.to_canonical()).await?;
+            admission
+                .admit_with_limit(user.spec.uid, ip.to_canonical(), user.spec.device_limit)
+                .await?;
         }
         self.open(user, ip)
     }

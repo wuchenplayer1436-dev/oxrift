@@ -38,6 +38,9 @@ user_sets:
 | `security` | 可选。示例使用 [TLS 入站](../security/tls.md#入站)，可用类型见[安全设置](../security/README.md)。 |
 | `multiplex` | 可选。在 [VLESS](vless.md#多路复用) 或 [VMess](vmess.md#多路复用) 入站接受 sing-mux。 |
 | `udp_over_tcp` | 可选。见 [SOCKS5](socks5.md#udp-over-tcp)、[VLESS](vless.md#udp-over-tcp)、[VMess](vmess.md#udp-over-tcp)、[Shadowsocks](shadowsocks.md#udp-over-tcp) 或 [NaïveProxy](naive.md#udp-over-tcp)。 |
+| `mptcp` | 可选，默认 `false`。设为 `true` 时在 Linux 上为该 TCP 监听启用 MPTCP（内核不支持时自动回退 TCP）。 |
+| `accept_proxy_protocol` | 可选，默认 `false`。设为 `true` 时在 TCP 入站接收 HAProxy PROXY protocol v1/v2 请求头并还原真实客户端源地址。 |
+| `proxy_protocol_trusted_cidrs` | 可选，IP/CIDR 列表。配置后，开启 `accept_proxy_protocol` 时仅接受来自该白名单的前置反代/中转机连接，其余来源直接拒绝。 |
 
 ## 用户集合
 

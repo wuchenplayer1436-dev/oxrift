@@ -2,7 +2,7 @@ mod client;
 
 pub use client::{Client, Datagrams};
 
-use std::net::SocketAddr;
+use std::{future::Future, net::SocketAddr};
 
 use anyhow::{Result, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -14,10 +14,13 @@ pub enum Request {
     Associate,
 }
 
-pub async fn request<T>(
+pub async fn request<T, F>(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized),
-    authenticate: Option<impl FnOnce(&[u8], &[u8]) -> Result<T>>,
-) -> Result<(Request, Option<T>)> {
+    authenticate: Option<impl FnOnce(Vec<u8>, Vec<u8>) -> F>,
+) -> Result<(Request, Option<T>)>
+where
+    F: Future<Output = Result<T>>,
+{
     ensure!(stream.read_u8().await? == 5, "invalid SOCKS version");
     let length = stream.read_u8().await? as usize;
     let mut methods = [0; 255];
@@ -38,10 +41,13 @@ pub async fn request<T>(
     Ok((read_command(stream).await?, account))
 }
 
-async fn authenticate_user<T>(
+async fn authenticate_user<T, F>(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized),
-    verify: impl FnOnce(&[u8], &[u8]) -> Result<T>,
-) -> Result<T> {
+    verify: impl FnOnce(Vec<u8>, Vec<u8>) -> F,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
     let account = async {
         ensure!(
             stream.read_u8().await? == 1,
@@ -55,7 +61,11 @@ async fn authenticate_user<T>(
         let password_length = stream.read_u8().await? as usize;
         ensure!(password_length != 0, "empty SOCKS5 password");
         stream.read_exact(&mut password[..password_length]).await?;
-        verify(&name[..name_length], &password[..password_length])
+        verify(
+            name[..name_length].to_vec(),
+            password[..password_length].to_vec(),
+        )
+        .await
     }
     .await;
     stream.write_all(&[1, u8::from(account.is_err())]).await?;

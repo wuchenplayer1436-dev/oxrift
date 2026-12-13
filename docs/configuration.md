@@ -19,6 +19,7 @@ limits:
 
 relay:
   splice: false  # Linux 原始 TCP 零拷贝转发
+  mptcp: false  # Linux 全局默认启用 MPTCP（内核不支持时自动回退 TCP）
 
 config_files:
   personal: "./config.yaml"  # “personal”为可自定义的配置实例名
@@ -74,6 +75,7 @@ remote_configs:
 | `limits.idle_timeout` | 连接空闲回收时间，默认 `"5m"`。 |
 | `limits.relay_buffer_budget` | 进程转发缓冲总预算，默认 `"128MiB"`。 |
 | `relay.splice` | 默认 `false`。设为 `true` 时，Linux 上符合条件的原始 TCP 连接使用 `splice()`。适用范围见 [TCP 转发](#tcp-转发)。 |
+| `relay.mptcp` | 默认 `false`。设为 `true` 时，Linux 上默认对所有 TCP 入站监听和出站连接启用 MPTCP（RFC 8684，`IPPROTO_MPTCP`），内核不支持时自动回退普通 TCP。 |
 | `config_files` | 可选。键为自定义实例名，值为[本地代理配置文件](#configyaml)的路径。 |
 | `system_proxy.enabled` | 默认 `false`，Windows 上可开启[系统代理](system-proxy.md)。 |
 | `system_proxy.config`、`system_proxy.inbound` | 启用时必填，分别引用本地实例和其中的 HTTP 入站。 |
@@ -86,8 +88,9 @@ remote_configs:
 | `remote_configs.<连接名>.url` | 面板的 HTTPS 基础地址。 |
 | `remote_configs.<连接名>.token` | V2Node 节点通讯密钥或 Xboard 机器 Token。 |
 | `remote_configs.<连接名>.node_ids` | V2Node 分配给本机的节点 ID 列表。 |
-| `remote_configs.<连接名>.mode` | Xboard 必填，填 `machine`。 |
-| `remote_configs.<连接名>.machine_id` | Xboard 服务器管理里的机器 ID，节点由面板分配。 |
+| `remote_configs.<连接名>.mode` | Xboard 必填，填 `machine` 或 `node`。 |
+| `remote_configs.<连接名>.machine_id` | Xboard 机器模式的机器 ID，节点由面板分配。 |
+| `remote_configs.<连接名>.mptcp` | 可选，默认 `false`。为该面板托管的 TCP 监听启用 MPTCP。 |
 | `remote_configs.<连接名>.server_ids` | PPanel 服务器 ID 列表。 |
 | `remote_configs.<连接名>.secret_key` | PPanel 节点密钥。 |
 | `remote_configs.<连接名>.tls_certificates` | 可选，配置本机证书和私钥路径。键格式见 [Xboard](panels/xbnode.md#协议与-tls) 和 [PPanel](panels/ppanel.md#支持的配置)。 |

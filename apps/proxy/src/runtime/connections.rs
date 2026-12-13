@@ -59,6 +59,9 @@ pub struct NodeState {
     pub(super) multiplex: super::multiplex::Policy,
     pub(super) xudp: Arc<super::xudp::Registry>,
     pub(super) udp_over_tcp: bool,
+    pub(super) mptcp: bool,
+    pub(super) accept_proxy_protocol: bool,
+    pub(super) proxy_protocol_trusted_cidrs: Vec<ipnet::IpNet>,
     pub(super) credentials: Option<super::passwords::Named>,
     pub staleness: Option<(Arc<Mutex<Instant>>, Duration)>,
 }
@@ -100,6 +103,9 @@ impl NodeState {
             multiplex: Default::default(),
             xudp: Default::default(),
             udp_over_tcp: false,
+            mptcp: false,
+            accept_proxy_protocol: false,
+            proxy_protocol_trusted_cidrs: Vec::new(),
             credentials: None,
             staleness: None,
         }
@@ -170,11 +176,11 @@ pub(super) async fn connection(
         Protocol::Socks5 => {
             let verify = node.credentials.as_ref().map(|credentials| {
                 let users = &node.users;
-                move |name: &[u8], password: &[u8]| {
+                move |name: Vec<u8>, password: Vec<u8>| async move {
                     let uuid = credentials
-                        .authenticate(name, password)
+                        .authenticate(&name, &password)
                         .context("invalid SOCKS5 credentials")?;
-                    users.connect_exact(uuid, peer.ip().to_canonical())
+                    users.connect_managed(uuid, peer.ip(), true).await
                 }
             });
             let (request, account) =

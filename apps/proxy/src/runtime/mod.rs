@@ -98,6 +98,7 @@ pub async fn prepare(config: Config, path: &Path) -> Result<Prepared> {
         .map(control_egress::ControlEgress::proxy);
     let shutdown = CancellationToken::new();
     let acme = acme::Manager::new(config.acme, path, proxy.clone(), shutdown.clone())?;
+    proxy_core::network::outbound::set_default_mptcp(config.relay.mptcp);
     let shared = Arc::new(Shared {
         permits: Arc::new(Semaphore::new(max_connections)),
         handshakes: Arc::new(Semaphore::new(max_connections.clamp(1, 2048))),
@@ -217,8 +218,8 @@ fn validate_listeners(sources: &[local::Prepared]) -> Result<()> {
             continue;
         }
         let (tcp, udp) = match listeners::SocketKind::for_node(node) {
-            listeners::SocketKind::Tcp => (true, node.shadowsocks.is_some()),
-            listeners::SocketKind::HttpProxy { tcp, udp }
+            listeners::SocketKind::Tcp { .. } => (true, node.shadowsocks.is_some()),
+            listeners::SocketKind::HttpProxy { tcp, udp, .. }
             | listeners::SocketKind::Tproxy { tcp, udp } => (tcp, udp),
             _ => (false, true),
         };

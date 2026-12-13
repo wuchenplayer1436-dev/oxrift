@@ -1,6 +1,7 @@
 mod acme;
 mod http;
 mod node;
+mod oxrift_routing;
 pub mod ppanel;
 mod users;
 mod v2node;
@@ -23,7 +24,9 @@ use proxy_core::users::UserSpec;
 use uuid::Uuid;
 
 pub use v2node::V2Node;
-pub use xbnode::{MachineNodes, MachineStatus, Usage, Xboard, XboardEvent};
+pub use xbnode::{
+    MachineNodes, MachineStatus, NetSpeed, Usage, Xboard, XboardEvent, XboardWsOutgoing,
+};
 
 pub enum Update<T> {
     Unchanged,
@@ -35,8 +38,11 @@ pub struct Node {
     pub listen: SocketAddr,
     pub transport: Transport,
     pub security: NodeSecurity,
+    pub tls_alpn: Vec<String>,
     pub protocol: NodeProtocol,
     pub multiplex: Option<MultiplexInbound>,
+    pub mptcp: bool,
+    pub accept_proxy_protocol: bool,
     pub routing: Option<RoutingPolicy>,
     pub pull_interval: Duration,
     pub push_interval: Duration,
@@ -80,6 +86,9 @@ pub enum NodeSecurity {
 pub enum NodeProtocol {
     Trojan,
     Vmess,
+    Socks5,
+    Http,
+    Naive,
     Mieru(proxy_config::MieruInbound),
     Vless {
         decryption: Option<EncryptionProfile>,

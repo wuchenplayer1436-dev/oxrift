@@ -1,13 +1,89 @@
 use std::{
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Once,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
 
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 use super::source;
+
+tokio::task_local! {
+    static MPTCP: bool;
+}
+
+static DEFAULT_MPTCP: AtomicBool = AtomicBool::new(false);
+static MPTCP_FALLBACK_LOGGED: Once = Once::new();
+
+#[cfg(target_os = "linux")]
+const IPPROTO_MPTCP: i32 = 262;
+
+pub fn set_default_mptcp(enabled: bool) {
+    DEFAULT_MPTCP.store(enabled, Ordering::Relaxed);
+}
+
+pub fn default_mptcp() -> bool {
+    DEFAULT_MPTCP.load(Ordering::Relaxed)
+}
+
+pub fn with_mptcp<F: Future>(enabled: bool, future: F) -> impl Future<Output = F::Output> {
+    MPTCP.scope(enabled, future)
+}
+
+fn mptcp_enabled() -> bool {
+    MPTCP
+        .try_with(|enabled| *enabled)
+        .unwrap_or_else(|_| default_mptcp())
+}
+
+fn log_mptcp_fallback(reason: &str) {
+    MPTCP_FALLBACK_LOGGED.call_once(|| {
+        log::warn!("MPTCP unavailable ({reason}); falling back to standard TCP");
+    });
+}
+
+fn new_tcp_socket(domain: Domain, mptcp: bool) -> io::Result<Socket> {
+    if mptcp {
+        #[cfg(target_os = "linux")]
+        match Socket::new(domain, Type::STREAM, Some(Protocol::from(IPPROTO_MPTCP))) {
+            Ok(socket) => return Ok(socket),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(
+                        libc::EPROTONOSUPPORT
+                            | libc::ENOPROTOOPT
+                            | libc::EAFNOSUPPORT
+                            | libc::EPERM
+                            | libc::EINVAL
+                    )
+                ) =>
+            {
+                log_mptcp_fallback(&error.to_string());
+            }
+            Err(error) => return Err(error),
+        }
+        #[cfg(not(target_os = "linux"))]
+        log_mptcp_fallback("requires Linux kernel 5.6+ with MPTCP enabled");
+    }
+    Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
+}
+
+pub fn listen_tcp(address: SocketAddr, mptcp: bool) -> io::Result<TcpListener> {
+    let use_mptcp = mptcp || default_mptcp();
+    let socket = new_tcp_socket(Domain::for_address(address), use_mptcp)?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
+}
 
 pub fn received_on<F: std::future::Future>(
     ip: Option<IpAddr>,
@@ -109,14 +185,11 @@ pub fn mark_socket(socket: &SockRef<'_>, target: IpAddr) -> io::Result<()> {
 
 pub async fn tcp(target: SocketAddr) -> io::Result<TcpStream> {
     let source = source::current().binding(target.ip())?;
-    if source.is_none() && route_option(target.ip()) == 0 {
+    let mptcp = mptcp_enabled();
+    if !mptcp && source.is_none() && route_option(target.ip()) == 0 {
         return TcpStream::connect(target).await;
     }
-    let socket = if target.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
+    let socket = create_async_tcp_socket(target, mptcp)?;
     bypass(&SockRef::from(&socket), target.ip())?;
     if let Some(source) = source {
         #[cfg(target_os = "linux")]
@@ -124,6 +197,27 @@ pub async fn tcp(target: SocketAddr) -> io::Result<TcpStream> {
         socket.bind(SocketAddr::new(source, 0))?;
     }
     socket.connect(target).await
+}
+
+fn create_async_tcp_socket(target: SocketAddr, mptcp: bool) -> io::Result<TcpSocket> {
+    #[cfg(target_os = "linux")]
+    if mptcp {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+
+        let socket = new_tcp_socket(Domain::for_address(target), true)?;
+        socket.set_nonblocking(true)?;
+        // SAFETY: socket is a newly created, owned non-blocking SOCK_STREAM fd.
+        return Ok(unsafe { TcpSocket::from_raw_fd(socket.into_raw_fd()) });
+    }
+    #[cfg(not(target_os = "linux"))]
+    if mptcp {
+        log_mptcp_fallback("requires Linux kernel 5.6+ with MPTCP enabled");
+    }
+    if target.is_ipv4() {
+        TcpSocket::new_v4()
+    } else {
+        TcpSocket::new_v6()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -212,4 +306,49 @@ pub fn udp_async(bind: SocketAddr, target: IpAddr) -> io::Result<tokio::net::Udp
     let socket = udp(bind, target)?;
     socket.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(socket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn mptcp_listen_and_dial_loopback_with_fallback() {
+        let listener = listen_tcp("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 5];
+            stream.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"mptcp");
+            stream.write_all(b"ok").await.unwrap();
+        });
+
+        let mut client = with_mptcp(true, tcp(addr)).await.unwrap();
+        client.write_all(b"mptcp").await.unwrap();
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_local_mptcp_overrides_default() {
+        let prev = default_mptcp();
+        set_default_mptcp(false);
+        assert!(!mptcp_enabled());
+        with_mptcp(true, async {
+            assert!(mptcp_enabled());
+        })
+        .await;
+        set_default_mptcp(true);
+        assert!(mptcp_enabled());
+        with_mptcp(false, async {
+            assert!(!mptcp_enabled());
+        })
+        .await;
+        set_default_mptcp(prev);
+    }
 }

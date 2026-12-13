@@ -1,10 +1,15 @@
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::IpAddr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{StatusCode, Url, Version, header};
-use serde::Deserialize;
-use tokio::time::timeout;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::{sync::mpsc, time::timeout};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -14,17 +19,33 @@ use tokio_tungstenite::{
     },
 };
 
-use super::{Xboard, decode};
+use super::{MachineStatus, Xboard, decode};
 
 const HANDSHAKE: &str = "api/v2/server/handshake";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum XboardEvent {
     Ready,
     Nodes,
     Node(u64),
+    Devices {
+        node_id: Option<u64>,
+        users: HashMap<u64, Vec<IpAddr>>,
+    },
+}
+
+#[derive(Clone)]
+pub enum XboardWsOutgoing {
+    ReportDevices {
+        node_id: Option<u64>,
+        devices: BTreeMap<u64, Vec<IpAddr>>,
+    },
+    NodeStatus {
+        node_id: Option<u64>,
+        status: MachineStatus,
+    },
 }
 
 #[derive(Deserialize)]
@@ -42,22 +63,84 @@ struct WebSocket {
 struct Frame<'a> {
     event: &'a str,
     #[serde(default)]
-    data: Data,
+    data: Value,
 }
 
-#[derive(Default, Deserialize)]
-struct Data {
-    machine_id: Option<u64>,
+#[derive(Serialize)]
+struct OutgoingFrame<'a, T: Serialize> {
+    event: &'a str,
+    data: T,
+    timestamp: i64,
+}
+
+#[derive(Serialize)]
+struct MachineDevicePayload<'a> {
+    node_id: u64,
+    devices: &'a BTreeMap<u64, Vec<IpAddr>>,
+}
+
+#[derive(Serialize)]
+struct NodeStatusPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
     node_id: Option<u64>,
+    #[serde(flatten)]
+    status: MachineStatus,
+    kernel_status: bool,
+}
+
+fn unix_timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn extract_u64(data: &Value, key: &str) -> Option<u64> {
+    match data.get(key)? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+const MAX_SYNC_DEVICE_USERS: usize = 65_536;
+const MAX_SYNC_DEVICE_IPS_PER_USER: usize = 256;
+
+fn parse_device_users(data: &Value) -> HashMap<u64, Vec<IpAddr>> {
+    let mut result = HashMap::new();
+    let Some(users_obj) = data.get("users").and_then(Value::as_object) else {
+        return result;
+    };
+    for (uid_str, ips_val) in users_obj.iter().take(MAX_SYNC_DEVICE_USERS) {
+        let Ok(uid) = uid_str.trim().parse::<u64>() else {
+            continue;
+        };
+        let Some(arr) = ips_val.as_array() else {
+            continue;
+        };
+        let ips: Vec<IpAddr> = arr
+            .iter()
+            .take(MAX_SYNC_DEVICE_IPS_PER_USER)
+            .filter_map(Value::as_str)
+            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+            .collect();
+        result.insert(uid, ips);
+    }
+    result
 }
 
 impl Xboard {
-    pub async fn watch(&self, mut notify: impl FnMut(XboardEvent) + Send) -> Result<bool> {
+    pub async fn watch(
+        &self,
+        node_id: Option<u64>,
+        mut outgoing: mpsc::Receiver<XboardWsOutgoing>,
+        mut notify: impl FnMut(XboardEvent) + Send,
+    ) -> Result<bool> {
         let response = self
             .client
             .post(self.base.join(HANDSHAKE)?)
             .header(header::ACCEPT, "application/json")
-            .json(&self.auth(None))
+            .json(&self.auth(node_id))
             .send()
             .await
             .map_err(reqwest::Error::without_url)?;
@@ -82,7 +165,7 @@ impl Xboard {
             self.client
                 .get(url)
                 .version(Version::HTTP_11)
-                .query(&self.auth(None))
+                .query(&self.auth(node_id))
                 .header(header::CONNECTION, "Upgrade")
                 .header(header::UPGRADE, "websocket")
                 .header("Sec-WebSocket-Key", key)
@@ -122,53 +205,97 @@ impl Xboard {
         let config = WebSocketConfig::default().max_message_size(Some(16 * 1024 * 1024));
         let mut stream = WebSocketStream::from_raw_socket(io, Role::Client, Some(config)).await;
         let mut authorized = false;
-        while let Some(message) = timeout(
-            if authorized {
+
+        loop {
+            let idle = if authorized {
                 IDLE_TIMEOUT
             } else {
                 HANDSHAKE_TIMEOUT
-            },
-            stream.next(),
-        )
-        .await
-        .context("Xboard WebSocket peer timed out")?
-        {
-            match message.context("read Xboard WebSocket frame")? {
-                Message::Text(text) => {
-                    let frame: Frame<'_> = serde_json::from_str(&text)
-                        .map_err(|_| anyhow::anyhow!("invalid Xboard WebSocket event"))?;
-                    if !authorized {
-                        ensure!(
-                            frame.event == "auth.success"
-                                && frame.data.machine_id == Some(self.machine_id),
-                            "Xboard WebSocket did not authenticate this machine"
-                        );
-                        authorized = true;
-                        notify(XboardEvent::Ready);
-                        continue;
-                    }
-                    match frame.event {
-                        "ping" => timeout(
-                            HANDSHAKE_TIMEOUT,
-                            stream.send(Message::Text(r#"{"event":"pong"}"#.into())),
-                        )
+            };
+            tokio::select! {
+                outgoing_msg = outgoing.recv(), if authorized => {
+                    let Some(msg) = outgoing_msg else { continue; };
+                    let text = encode_outgoing(msg)?;
+                    timeout(HANDSHAKE_TIMEOUT, stream.send(Message::Text(text.into())))
                         .await
-                        .context("Xboard WebSocket pong timed out")??,
-                        "sync.nodes" => notify(XboardEvent::Nodes),
-                        "sync.config" | "sync.users" | "sync.user.delta" => {
-                            if let Some(id) = frame.data.node_id.filter(|id| *id > 0) {
-                                notify(XboardEvent::Node(id));
+                        .context("Xboard WebSocket send timed out")??;
+                }
+                next = timeout(idle, stream.next()) => {
+                    let Some(message) = next.context("Xboard WebSocket peer timed out")? else {
+                        break;
+                    };
+                    match message.context("read Xboard WebSocket frame")? {
+                        Message::Text(text) => {
+                            let frame: Frame<'_> = serde_json::from_str(&text)
+                                .map_err(|_| anyhow::anyhow!("invalid Xboard WebSocket event"))?;
+                            if frame.event == "error" {
+                                let msg = frame
+                                    .data
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown error");
+                                bail!("Xboard WebSocket reported an error: {msg}");
+                            }
+                            if !authorized {
+                                if frame.event == "auth.success" {
+                                    if let Some(expected_mid) = self.machine_id() {
+                                        ensure!(
+                                            extract_u64(&frame.data, "machine_id") == Some(expected_mid),
+                                            "Xboard WebSocket did not authenticate this machine"
+                                        );
+                                    } else if let Some(expected_nid) = node_id
+                                        && let Some(got_nid) = extract_u64(&frame.data, "node_id")
+                                    {
+                                        ensure!(
+                                            got_nid == expected_nid,
+                                            "Xboard WebSocket authenticated a different node"
+                                        );
+                                    }
+                                    authorized = true;
+                                    notify(XboardEvent::Ready);
+                                    continue;
+                                }
+                                // Panel may push an initial sync frame before auth.success (matching Xboard-Node).
+                                authorized = true;
+                                notify(XboardEvent::Ready);
+                            }
+                            match frame.event {
+                                "ping" => timeout(
+                                    HANDSHAKE_TIMEOUT,
+                                    stream.send(Message::Text(r#"{"event":"pong"}"#.into())),
+                                )
+                                .await
+                                .context("Xboard WebSocket pong timed out")??,
+                                "auth.success" => {}
+                                "sync.nodes" => notify(XboardEvent::Nodes),
+                                "sync.config" | "sync.users" | "sync.user.delta" => {
+                                    let target = extract_u64(&frame.data, "node_id")
+                                        .filter(|id| *id > 0)
+                                        .or(node_id);
+                                    if let Some(id) = target {
+                                        notify(XboardEvent::Node(id));
+                                    }
+                                }
+                                "sync.devices" => {
+                                    let target = extract_u64(&frame.data, "node_id")
+                                        .filter(|id| *id > 0)
+                                        .or(node_id);
+                                    let users = parse_device_users(&frame.data);
+                                    notify(XboardEvent::Devices {
+                                        node_id: target,
+                                        users,
+                                    });
+                                }
+                                _ => {}
                             }
                         }
-                        "error" => bail!("Xboard WebSocket reported an error"),
+                        Message::Ping(_) => timeout(HANDSHAKE_TIMEOUT, stream.flush())
+                            .await
+                            .context("Xboard WebSocket pong timed out")??,
+                        Message::Close(_) => break,
                         _ => {}
                     }
                 }
-                Message::Ping(_) => timeout(HANDSHAKE_TIMEOUT, stream.flush())
-                    .await
-                    .context("Xboard WebSocket pong timed out")??,
-                Message::Close(_) => break,
-                _ => {}
             }
         }
         ensure!(authorized, "Xboard WebSocket closed before authentication");
@@ -193,7 +320,12 @@ impl Xboard {
             .map_err(|_| anyhow::anyhow!("invalid Xboard WebSocket scheme"))?;
         let query: Vec<_> = url
             .query_pairs()
-            .filter(|(name, _)| !matches!(name.as_ref(), "token" | "machine_id" | "node_id"))
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_ref(),
+                    "token" | "machine_id" | "node_id" | "node_type"
+                )
+            })
             .map(|(name, value)| (name.into_owned(), value.into_owned()))
             .collect();
         url.set_query(None);
@@ -201,5 +333,41 @@ impl Xboard {
             url.query_pairs_mut().extend_pairs(query);
         }
         Ok(url)
+    }
+}
+
+fn encode_outgoing(msg: XboardWsOutgoing) -> Result<String> {
+    let timestamp = unix_timestamp();
+    match msg {
+        XboardWsOutgoing::ReportDevices {
+            node_id: Some(node_id),
+            devices,
+        } => Ok(serde_json::to_string(&OutgoingFrame {
+            event: "report.devices",
+            data: MachineDevicePayload {
+                node_id,
+                devices: &devices,
+            },
+            timestamp,
+        })?),
+        XboardWsOutgoing::ReportDevices {
+            node_id: None,
+            devices,
+        } => Ok(serde_json::to_string(&OutgoingFrame {
+            event: "report.devices",
+            data: devices,
+            timestamp,
+        })?),
+        XboardWsOutgoing::NodeStatus { node_id, status } => {
+            Ok(serde_json::to_string(&OutgoingFrame {
+                event: "node.status",
+                data: NodeStatusPayload {
+                    node_id,
+                    status,
+                    kernel_status: true,
+                },
+                timestamp,
+            })?)
+        }
     }
 }

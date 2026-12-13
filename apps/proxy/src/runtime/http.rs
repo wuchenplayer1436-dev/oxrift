@@ -1,4 +1,8 @@
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    task::{Context as TaskContext, Poll},
+};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -10,10 +14,14 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use proxy_core::{
     Stream,
     protocol::{Destination, address::Host},
-    relay,
+    relay::{self, Flow},
     users::Session,
 };
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::mpsc,
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::connections::{NodeState, Shared};
@@ -41,7 +49,8 @@ pub(super) async fn serve(
         .serve_connection(
             TokioIo::new(stream),
             service_fn(|request: Request<Incoming>| async {
-                let Ok(account) = authorize(request.headers(), node, peer, authorization) else {
+                let Ok(account) = authorize(request.headers(), node, peer, authorization).await
+                else {
                     let mut denied = response(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
                     denied.headers_mut().insert(
                         header::PROXY_AUTHENTICATE,
@@ -104,12 +113,13 @@ pub(super) async fn serve(
     Ok(())
 }
 
-fn authorize(
+async fn authorize(
     headers: &HeaderMap,
     node: &NodeState,
     peer: SocketAddr,
     internal: Option<&http::HeaderValue>,
 ) -> Result<Option<Session>> {
+    ensure!(node.fresh(), "panel user data is stale");
     if let Some(expected) = internal {
         let supplied = headers
             .get(header::PROXY_AUTHORIZATION)
@@ -149,7 +159,7 @@ fn authorize(
         .authenticate(&value[..split], &value[split + 1..])
         .context("invalid proxy credentials")?;
     Ok(Some(
-        node.users.connect_exact(uuid, peer.ip().to_canonical())?,
+        node.users.connect_managed(uuid, peer.ip(), true).await?,
     ))
 }
 
@@ -212,12 +222,15 @@ async fn forward(
         .headers_mut()
         .insert(header::CONNECTION, http::HeaderValue::from_static("close"));
 
-    let (remote, account) = match account {
-        Some(account) if account.rate().is_some() => (
-            limited_upstream(remote, account, shared, cancellation.clone()),
-            None,
-        ),
-        account => (remote, account),
+    let remote: Stream = match account {
+        Some(account) if account.rate().is_some() => {
+            limited_upstream(remote, account, shared, cancellation.clone())
+        }
+        Some(account) => Box::new(CountedStream {
+            inner: remote,
+            account,
+        }),
+        None => remote,
     };
     let (mut sender, connection) =
         match hyper::client::conn::http1::handshake(TokioIo::new(remote)).await {
@@ -226,7 +239,6 @@ async fn forward(
         };
     let cancellation = cancellation.clone();
     tokio::spawn(async move {
-        let _account = account;
         tokio::select! {
             _ = cancellation.cancelled() => {},
             result = connection => {
@@ -247,6 +259,56 @@ async fn forward(
         }
         Ok(_) => response(StatusCode::BAD_GATEWAY),
         Err(_) => response(StatusCode::GATEWAY_TIMEOUT),
+    }
+}
+
+struct CountedStream {
+    inner: Stream,
+    account: Session,
+}
+
+impl AsyncRead for CountedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &result {
+            let read = buf.filled().len().saturating_sub(before);
+            if read > 0 {
+                self.account.count(Flow::Download, read);
+            }
+        }
+        result
+    }
+}
+
+impl AsyncWrite for CountedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = &result
+            && *written > 0
+        {
+            self.account.count(Flow::Upload, *written);
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
 }
 

@@ -492,6 +492,9 @@ fn prepare_node(
     };
     let mut state = NodeState::local(name, spec.protocol, ingress, users, router);
     state.udp_over_tcp = spec.udp_over_tcp;
+    state.mptcp = spec.mptcp;
+    state.accept_proxy_protocol = spec.accept_proxy_protocol;
+    state.proxy_protocol_trusted_cidrs = spec.proxy_protocol_trusted_cidrs;
     state.credentials = credentials;
     state.shadowsocks = shadowsocks;
     state.tproxy = tproxy;

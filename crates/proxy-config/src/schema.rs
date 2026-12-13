@@ -90,6 +90,7 @@ pub struct Limits {
 #[serde(default, deny_unknown_fields)]
 pub struct Relay {
     pub splice: bool,
+    pub mptcp: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -99,6 +100,8 @@ pub struct PanelBinding {
     pub token: SecretValue,
     pub node_ids: Vec<u64>,
     pub max_user_staleness: Option<String>,
+    #[serde(default)]
+    pub mptcp: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -110,12 +113,47 @@ pub struct XboardBinding {
     pub max_user_staleness: Option<String>,
     #[serde(default, deserialize_with = "unique_map")]
     pub tls_certificates: BTreeMap<String, PanelCertificateFiles>,
+    #[serde(default)]
+    pub mptcp: bool,
+    #[serde(default)]
+    pub proxy_protocol_trusted_cidrs: Vec<ipnet::IpNet>,
+    pub geodata: Option<crate::GeoData>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XboardNodeBinding {
+    pub url: String,
+    pub node_id: Option<u64>,
+    #[serde(default)]
+    pub node_ids: Vec<u64>,
+    pub node_type: Option<String>,
+    pub token: SecretValue,
+    pub max_user_staleness: Option<String>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub tls_certificates: BTreeMap<String, PanelCertificateFiles>,
+    #[serde(default)]
+    pub mptcp: bool,
+    #[serde(default)]
+    pub proxy_protocol_trusted_cidrs: Vec<ipnet::IpNet>,
+    pub geodata: Option<crate::GeoData>,
+}
+
+impl XboardNodeBinding {
+    pub fn resolved_node_ids(&self) -> Vec<u64> {
+        if !self.node_ids.is_empty() {
+            self.node_ids.clone()
+        } else {
+            self.node_id.into_iter().collect()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum XboardMode {
     Machine(XboardBinding),
+    Node(XboardNodeBinding),
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -127,6 +165,8 @@ pub struct PpanelBinding {
     pub max_user_staleness: Option<String>,
     #[serde(default, deserialize_with = "unique_map")]
     pub tls_certificates: BTreeMap<String, PanelCertificateFiles>,
+    #[serde(default)]
+    pub mptcp: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -208,6 +248,12 @@ pub struct Inbound {
     pub multiplex: Option<MultiplexInbound>,
     #[serde(default)]
     pub udp_over_tcp: bool,
+    #[serde(default)]
+    pub mptcp: bool,
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
+    #[serde(default)]
+    pub proxy_protocol_trusted_cidrs: Vec<ipnet::IpNet>,
     #[serde(default)]
     pub transport: Transport,
     #[serde(default)]
@@ -331,6 +377,8 @@ pub struct Outbound {
     pub username: Option<String>,
     pub cipher: Option<String>,
     pub password: Option<SecretValue>,
+    #[serde(default)]
+    pub mptcp: bool,
     #[serde(default)]
     pub transport: Transport,
     #[serde(default)]

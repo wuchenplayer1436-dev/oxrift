@@ -37,6 +37,7 @@ routing:
 | `security` | 可选。示例使用 [TLS 出站](../security/tls.md#出站)，可用类型见[安全设置](../security/README.md)。 |
 | `multiplex` | 可选。为普通 [VLESS](vless.md#多路复用) 或 [VMess](vmess.md#多路复用) 出站开启 sing-mux。 |
 | `udp_over_tcp` | 可选。见 [SOCKS5](socks5.md#udp-over-tcp)、[VLESS](vless.md#udp-over-tcp)、[VMess](vmess.md#udp-over-tcp)、[Shadowsocks](shadowsocks.md#udp-over-tcp) 或 [NaïveProxy](naive.md#udp-over-tcp)。 |
+| `mptcp` | 可选，默认 `false`。设为 `true` 时在 Linux 上使用 MPTCP 建立该出站的 TCP 连接（内核不支持时自动回退 TCP）。 |
 | `routing.default_outbound` | 填写默认出站的键，见[路由](../routing.md)。 |
 
 UoT 通过可靠流传递 UDP，底层丢包重传可能增加后续报文的延迟。

@@ -5,6 +5,7 @@ use proxy_config::{
     Dns, GeoData, GeoSource, Hysteria2Obfs, Outbound, Routing, SecretValue, Security,
 };
 use serde::{Deserialize, Deserializer, de};
+use serde_json::Value;
 
 use crate::RoutingPolicy;
 
@@ -26,12 +27,19 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
-pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<RoutingPolicy>, D::Error>
+pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<RoutingPolicy>, D::Error>
 where
     D: Deserializer<'de>,
 {
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if matches!(&value, Value::Null) || matches!(&value, Value::Array(arr) if arr.is_empty()) {
+        return Ok(None);
+    }
     // Serde diagnostics can include raw values. Routing responses contain credentials.
-    let policy = NativeRouting::deserialize(deserializer)
+    let policy = NativeRouting::deserialize(value)
         .map_err(|_| de::Error::custom("invalid oxrift_routing schema"))?;
     ensure_native_policy(policy)
         .map(Some)
@@ -61,6 +69,7 @@ fn ensure_native_policy(policy: NativeRouting) -> Result<RoutingPolicy> {
             "oxrift_routing outbounds must use literal credentials and no local certificate files"
         );
     }
+    policy.routing.validate_outbounds(&policy.outbounds)?;
     if let Some(geodata) = &policy.geodata {
         for source in [&geodata.geosite, &geodata.geoip].into_iter().flatten() {
             ensure!(

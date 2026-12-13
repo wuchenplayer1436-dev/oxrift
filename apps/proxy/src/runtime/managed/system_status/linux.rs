@@ -2,7 +2,7 @@ use std::{ffi::CString, fs, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Pat
 
 use anyhow::{Context, Result};
 
-use super::{Cpu, Sample, Usage, usage};
+use super::{Cpu, NetCounters, Sample, Usage, usage};
 
 pub(super) fn collect(path: &Path) -> Result<Sample> {
     let stat = fs::read_to_string("/proc/stat")?;
@@ -49,7 +49,35 @@ pub(super) fn collect(path: &Path) -> Result<Sample> {
         mem,
         swap,
         disk: disk(path),
+        net: net_counters(),
     })
+}
+
+fn net_counters() -> Option<NetCounters> {
+    let text = fs::read_to_string("/proc/net/dev").ok()?;
+    let mut rx_bytes = 0u64;
+    let mut tx_bytes = 0u64;
+    for line in text.lines().skip(2) {
+        let Some((iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = iface.trim();
+        if iface == "lo" || iface.is_empty() {
+            continue;
+        }
+        let mut fields = rest.split_whitespace();
+        let rx = fields
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let tx = fields
+            .nth(7)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        rx_bytes = rx_bytes.saturating_add(rx);
+        tx_bytes = tx_bytes.saturating_add(tx);
+    }
+    Some(NetCounters { rx_bytes, tx_bytes })
 }
 
 fn disk(path: &Path) -> Option<Usage> {

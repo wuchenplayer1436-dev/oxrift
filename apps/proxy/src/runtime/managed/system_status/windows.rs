@@ -40,6 +40,7 @@ pub(super) fn collect(path: &Path) -> Result<Sample> {
         mem,
         swap: None,
         disk: disk(path),
+        net: None,
     })
 }
 

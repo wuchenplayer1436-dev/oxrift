@@ -1,7 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use anyhow::Result;
-use panel_adapters::{MachineStatus, Usage};
+use panel_adapters::{MachineStatus, NetSpeed, Usage};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -14,16 +17,24 @@ struct Cpu {
     idle: u64,
 }
 
+#[derive(Clone, Copy)]
+struct NetCounters {
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
 struct Sample {
     cpu: Cpu,
     mem: Usage,
     swap: Option<Usage>,
     disk: Option<Usage>,
+    net: Option<NetCounters>,
 }
 
 pub(super) struct Sampler {
     path: PathBuf,
     previous: Option<Cpu>,
+    previous_net: Option<(Instant, NetCounters)>,
 }
 
 impl Sampler {
@@ -36,12 +47,14 @@ impl Sampler {
         Self {
             path,
             previous: None,
+            previous_net: None,
         }
     }
 
     pub(super) async fn sample(&mut self) -> Result<MachineStatus> {
         let path = self.path.clone();
         let sample = tokio::task::spawn_blocking(move || collect(&path)).await??;
+        let now = Instant::now();
         let (total, idle) =
             self.previous
                 .replace(sample.cpu)
@@ -56,11 +69,23 @@ impl Sampler {
         } else {
             100.0 * (total.saturating_sub(idle) as f64 / total as f64)
         };
+        let net = sample.net.and_then(|current| {
+            let previous = self.previous_net.replace((now, current))?;
+            let elapsed = now.saturating_duration_since(previous.0).as_secs_f64();
+            if elapsed <= 0.0 {
+                return None;
+            }
+            Some(NetSpeed {
+                in_speed: current.rx_bytes.saturating_sub(previous.1.rx_bytes) as f64 / elapsed,
+                out_speed: current.tx_bytes.saturating_sub(previous.1.tx_bytes) as f64 / elapsed,
+            })
+        });
         Ok(MachineStatus {
             cpu,
             mem: sample.mem,
             swap: sample.swap,
             disk: sample.disk,
+            net,
         })
     }
 }

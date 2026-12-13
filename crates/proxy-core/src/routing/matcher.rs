@@ -212,14 +212,20 @@ impl<'a> Request<'a> {
     ) -> Self {
         let (domain, address) = match &target.host {
             Host::Domain(domain) => {
-                let address = if resolve_destination {
-                    Address::Unknown
+                if let Ok(ip) = domain.trim_matches(['[', ']']).parse::<IpAddr>() {
+                    // Treat IP literals sent inside a domain field as canonical IPs so they
+                    // cannot bypass ip_cidrs / geoip rules when resolve_destination is false.
+                    (None, Address::Known(ip.to_canonical()))
                 } else {
-                    Address::Absent
-                };
-                (Some(normalize_domain(domain)), address)
+                    let address = if resolve_destination {
+                        Address::Unknown
+                    } else {
+                        Address::Absent
+                    };
+                    (Some(normalize_domain(domain)), address)
+                }
             }
-            Host::Ip(ip) => (None, Address::Known(*ip)),
+            Host::Ip(ip) => (None, Address::Known(ip.to_canonical())),
         };
         Self {
             inbound,
@@ -441,13 +447,14 @@ struct GeoConditions {
 impl GeoConditions {
     fn matches(&self, request: &Request<'_>) -> Match {
         let snapshot = request.geodata.expect("Geo conditions require a snapshot");
-        let immediate =
-            optional_match(&self.sites, |key| {
-                request
-                    .domain
-                    .as_deref()
-                    .is_some_and(|domain| snapshot.domain(key, domain))
-            }) && optional_match(&self.sources, |key| snapshot.ip(key, request.source.ip()));
+        let immediate = optional_match(&self.sites, |key| {
+            request
+                .domain
+                .as_deref()
+                .is_some_and(|domain| snapshot.domain(key, domain))
+        }) && optional_match(&self.sources, |key| {
+            snapshot.ip(key, request.source.ip().to_canonical())
+        });
         Match::from(immediate)
             .and(|| request.match_address(&self.targets, |key, ip| snapshot.ip(key, ip)))
     }
@@ -643,4 +650,97 @@ pub(super) fn port_ranges(specs: Vec<PortSpec>) -> Result<Vec<RangeInclusive<u16
             Ok(start..=end)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proxy_config::Rule;
+
+    #[tokio::test]
+    async fn ipv4_mapped_ipv6_destination_matches_ipv4_block_cidr() {
+        let routing = Routing {
+            default_outbound: "direct".into(),
+            resolve_destination: false,
+            sniff: None,
+            rules: vec![Rule {
+                selector: Selector {
+                    domains: Vec::new(),
+                    domain_suffixes: Vec::new(),
+                    domain_keywords: Vec::new(),
+                    domain_wildcards: Vec::new(),
+                    domain_regexes: Vec::new(),
+                    ip_cidrs: vec!["127.0.0.0/8".into(), "169.254.0.0/16".into()],
+                    source_ip_cidrs: Vec::new(),
+                    geosite: Vec::new(),
+                    rule_set: Vec::new(),
+                    geoip: Vec::new(),
+                    source_geoip: Vec::new(),
+                    destination_ports: Vec::new(),
+                    source_ports: Vec::new(),
+                    network: None,
+                    sniffed_protocols: Vec::new(),
+                    inbounds: Vec::new(),
+                    and: None,
+                    or: None,
+                    not: None,
+                },
+                outbound: "block".into(),
+            }],
+        };
+        let compiled =
+            CompiledRouting::new(routing, &Arc::default(), &Arc::new(RuleSets::default())).unwrap();
+        let resolver = Resolver::default();
+        let source: SocketAddr = "203.0.113.10:12345".parse().unwrap();
+
+        for mapped in ["::ffff:127.0.0.1", "::ffff:169.254.169.254"] {
+            let target = Destination {
+                host: Host::Ip(mapped.parse().unwrap()),
+                port: 80,
+            };
+            let choice = compiled
+                .outbound(
+                    "in",
+                    source,
+                    "tcp",
+                    RouteTarget {
+                        destination: &target,
+                        ipv4: None,
+                        sniffed: None,
+                    },
+                    &resolver,
+                )
+                .await;
+            assert_eq!(
+                choice.outbound.as_ref(),
+                "block",
+                "failed to block {mapped}"
+            );
+        }
+
+        for smuggled in ["127.0.0.1", "::ffff:127.0.0.1", "[::ffff:169.254.169.254]"] {
+            let target = Destination {
+                host: Host::Domain(smuggled.into()),
+                port: 80,
+            };
+            let choice = compiled
+                .outbound(
+                    "in",
+                    source,
+                    "tcp",
+                    RouteTarget {
+                        destination: &target,
+                        ipv4: None,
+                        sniffed: None,
+                    },
+                    &resolver,
+                )
+                .await;
+            assert_eq!(
+                choice.outbound.as_ref(),
+                "block",
+                "failed to block smuggled IP {smuggled}"
+            );
+        }
+    }
 }
