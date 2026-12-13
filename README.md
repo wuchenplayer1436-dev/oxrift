@@ -46,22 +46,28 @@ Oxrift 是一个用 Rust 编写特化多用户性能和单节点多实例功能�
 **安装或更新 Oxrift**
 
 ```bash
-curl -fsSLo oxrift-install.sh https://raw.githubusercontent.com/hajidishu/oxrift/main/scripts/install.sh && bash oxrift-install.sh
+curl -fsSLo oxrift-install.sh https://raw.githubusercontent.com/wuchenplayer1436-dev/oxrift/main/scripts/install.sh && bash oxrift-install.sh
 ```
 
 **安装并接入 V2Node 面板**
 
 ```bash
-curl -fsSLo oxrift-install.sh https://raw.githubusercontent.com/hajidishu/oxrift/main/scripts/install.sh && bash oxrift-install.sh --interface v2node --api-host 'https://panel.example.com' --node-id '12' --api-key '你的节点通讯密钥'
+curl -fsSLo oxrift-install.sh https://raw.githubusercontent.com/wuchenplayer1436-dev/oxrift/main/scripts/install.sh && bash oxrift-install.sh --interface v2node --api-host 'https://panel.example.com' --node-id '12' --api-key '你的节点通讯密钥'
 ```
 
-`--interface` 指定面板 API 接口，目前支持 `v2node`。把示例中的地址、ID 和密钥换成面板提供的值。一个面板有多个节点时，可以写 `--node-id '12,13'`。脚本会生成 `/etc/oxrift/oxrift.yaml` 并启动开机自启的 `oxrift.service`，节点和用户由面板下发。更新时会保留原有配置。更换面板或接入多个面板的写法见 [V2Node 配置](docs/panels/v2node.md)。
+**安装并接入 Xboard 机器模式**
+
+```bash
+curl -fsSLo oxrift-install.sh https://raw.githubusercontent.com/wuchenplayer1436-dev/oxrift/main/scripts/install.sh && bash oxrift-install.sh --interface xbnode --api-host 'https://panel.example.com' --machine-id '7' --api-key '你的机器Token'
+```
+
+`--interface` 指定面板 API 接口，支持 `v2node` 与 `xbnode`。把示例中的地址、ID 和密钥换成面板提供的值。一个面板有多个节点时，可以写 `--node-id '12,13'`。脚本会生成 `/etc/oxrift/oxrift.yaml` 并启动开机自启的 `oxrift.service`，节点和用户由面板下发。更新时会保留原有配置。更换面板或接入多个面板的写法见 [V2Node 配置](docs/panels/v2node.md) 与 [Xboard 配置](docs/panels/xbnode.md)。
 
 用 `journalctl -u oxrift -f` 查看同步日志。需要手动添加节点时，参见[本地配置](docs/configuration.md)，保存后运行 `systemctl restart oxrift`。
 
 ## 手动运行
 
-从 v0.0.2 起，可以在 [GitHub Releases](https://github.com/hajidishu/oxrift/releases) 直接下载对应系统的可执行文件。Linux 下载后要赋予执行权限，例如 `chmod +x oxrift-linux-amd64`。Windows 使用 `oxrift-windows-amd64.exe`。项目和第三方许可证可在发布页单独下载。
+可以在 [GitHub Releases](https://github.com/wuchenplayer1436-dev/oxrift/releases) 直接下载对应系统的可执行文件（本分支提供的 Linux `x86_64` 二进制采用 `musl` 全静态链接，兼容 Alpine Linux 与所有主流 glibc 发行版）。Linux 下载后要赋予执行权限，例如 `chmod +x oxrift-linux-amd64`。Windows 使用 `oxrift-windows-amd64.exe`。
 
 也可以在仓库根目录用 Rust 1.92 或更新版本编译。
 

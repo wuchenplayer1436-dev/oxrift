@@ -11,20 +11,22 @@ panel_interface=
 api_host=
 api_key=
 node_ids=
+machine_id=
 while (($#)); do
     case $1 in
-        --interface|--api-host|--api-key|--node-id)
+        --interface|--api-host|--api-key|--node-id|--machine-id)
             [[ -n ${2:-} ]] || fail "$1 需要填写值。"
             case $1 in
                 --interface) panel_interface=$2 ;;
                 --api-host) api_host=$2 ;;
                 --api-key) api_key=$2 ;;
                 --node-id) node_ids=$2 ;;
+                --machine-id) machine_id=$2 ;;
             esac
             shift 2
             ;;
         -h|--help)
-            printf '用法：bash install.sh [版本号] [--interface v2node --api-host URL --node-id ID[,ID] --api-key KEY]\n'
+            printf '用法：bash install.sh [版本号] [--interface v2node|xbnode --api-host URL (--node-id ID[,ID] | --machine-id ID) --api-key KEY]\n'
             exit 0
             ;;
         --*) fail "未知选项：$1" ;;
@@ -38,14 +40,25 @@ done
 
 case $panel_interface in
     '')
-        [[ -z $api_host && -z $api_key && -z $node_ids ]] || fail '使用面板参数时请填写 --interface v2node。'
+        [[ -z $api_host && -z $api_key && -z $node_ids && -z $machine_id ]] || fail '使用面板参数时请填写 --interface v2node 或 xbnode。'
         ;;
     v2node)
         [[ -n $api_host && -n $api_key && -n $node_ids ]] || fail '接入 V2Node 时需要同时填写 --api-host、--node-id 和 --api-key。'
         [[ $node_ids =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || fail '节点 ID 必须是正整数，多个 ID 用英文逗号分隔。'
         [[ $api_host != *[[:cntrl:]]* && $api_key != *[[:cntrl:]]* ]] || fail '面板地址和密钥不能包含控制字符。'
         ;;
-    *) fail '不支持指定的面板接口。当前可用接口为 v2node。' ;;
+    xbnode)
+        [[ -n $api_host && -n $api_key ]] || fail '接入 Xboard 时需要填写 --api-host 和 --api-key。'
+        [[ $api_host != *[[:cntrl:]]* && $api_key != *[[:cntrl:]]* ]] || fail '面板地址和密钥不能包含控制字符。'
+        if [[ -n $machine_id ]]; then
+            [[ $machine_id =~ ^[1-9][0-9]*$ ]] || fail '机器 ID 必须是正整数。'
+        elif [[ -n $node_ids ]]; then
+            [[ $node_ids =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || fail '节点 ID 必须是正整数，多个 ID 用英文逗号分隔。'
+        else
+            fail '接入 Xboard 时请提供 --machine-id（机器模式）或 --node-id（节点模式）。'
+        fi
+        ;;
+    *) fail '不支持指定的面板接口。当前可用接口为 v2node、xbnode。' ;;
 esac
 
 yaml_string() {
@@ -63,6 +76,20 @@ write_config() {
             printf '    token: %s\n' "$(yaml_string "$api_key")"
             printf '    node_ids: [%s]\n' "${node_ids//,/, }"
             ;;
+        xbnode)
+            printf '\nremote_configs:\n  xboard:\n    interface: xbnode\n'
+            if [[ -n $machine_id ]]; then
+                printf '    mode: machine\n'
+                printf '    url: %s\n' "$(yaml_string "$api_host")"
+                printf '    machine_id: %s\n' "$machine_id"
+                printf '    token: %s\n' "$(yaml_string "$api_key")"
+            else
+                printf '    mode: node\n'
+                printf '    url: %s\n' "$(yaml_string "$api_host")"
+                printf '    node_ids: [%s]\n' "${node_ids//,/, }"
+                printf '    token: %s\n' "$(yaml_string "$api_key")"
+            fi
+            ;;
     esac
 }
 
@@ -79,12 +106,12 @@ for command in curl sha256sum systemctl useradd runuser flock; do
     command -v "$command" >/dev/null || fail "缺少命令 $command。"
 done
 
-repository=https://github.com/hajidishu/oxrift
+repository=https://github.com/wuchenplayer1436-dev/oxrift
 if [[ -z $version ]]; then
     latest=$(curl -fsSL --retry 3 -o /dev/null -w '%{url_effective}' "$repository/releases/latest")
     version=${latest##*/}
 fi
-[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '版本格式应为 v0.0.1。'
+[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || fail '版本格式应为 v0.0.4 或 v0.0.4-xboard.1。'
 release_url="$repository/releases/download/$version"
 
 work_dir=$(mktemp -d)
